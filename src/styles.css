@@ -788,6 +788,68 @@ input[type="checkbox"] {
   word-break: break-word;
 }
 
+.task-hover-card {
+  position: relative;
+  width: 100%;
+  margin-top: 12px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--bg) 55%, var(--panel));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+  box-sizing: border-box;
+  animation: hoverCardIn 0.14s ease-out;
+}
+@keyframes hoverCardIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.study-glance-wrap {
+  position: relative;
+}
+.study-glance-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 85;
+  width: 320px;
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: color-mix(in srgb, var(--panel) 96%, var(--bg));
+  backdrop-filter: blur(18px);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.4);
+}
+
+.focus-widget-shell {
+  width: 100vw;
+  height: 100vh;
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--panel) 94%, var(--bg));
+  color: var(--text);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  box-sizing: border-box;
+  overflow: hidden;
+  user-select: none;
+}
+.focus-widget-drag {
+  -webkit-app-region: drag;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.focus-widget-nodrag {
+  -webkit-app-region: no-drag;
+}
+
 .calendar {
   display: grid;
   grid-template-columns: repeat(7, 1fr);

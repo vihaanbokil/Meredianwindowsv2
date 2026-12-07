@@ -26,6 +26,8 @@ import {
   LogOut,
   Mail,
   Palette,
+  Pause,
+  Play,
   Plus,
   Printer,
   RotateCw,
@@ -38,11 +40,12 @@ import {
   Timer,
   Trash2,
   Upload,
-  Waves
+  Waves,
+  X
 } from "lucide-react";
 import { generatePaper } from "./lib/paperEngine";
 import { parseCsv, parseGmailText, parseIcs, rescheduleFromCurriculum } from "./lib/plan";
-import { formatDay, formatTime, isValidDate, monthMatrix, reminderCopy, sameDay, toInputDate, uid } from "./lib/dates";
+import { formatDay, formatTime, isValidDate, monthMatrix, pad, reminderCopy, sameDay, toInputDate, uid } from "./lib/dates";
 import {
   UNIVERSAL_CRAWLER_SCRIPT,
   rankAndEnrichWebTasks,
@@ -122,10 +125,15 @@ function playFocusChime() {
 
 function CompassMark() {
   return (
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-      <circle cx="12" cy="12" r="9" stroke="currentColor" />
-      <path d="M12 4v2M12 18v2M4 12h2M18 12h2" stroke="currentColor" />
-      <path d="M12 7l2.2 5L12 17l-2.2-5L12 7z" fill="currentColor" />
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-label="Meredian logo">
+      <path
+        d="M19.5 4.5L4.5 11.5L12.2 11.8L13.8 19.5L19.5 4.5Z"
+        fill="currentColor"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+        strokeLinecap="round"
+      />
     </svg>
   );
 }
@@ -203,13 +211,32 @@ function sanitizeWorkspace(raw: Workspace): Workspace {
 }
 
 export default function App() {
-  const [boot, setBoot] = useState(true);
+  const isFocusWidget = new URLSearchParams(window.location.search).get("focusWidget") === "1";
+  const [boot, setBoot] = useState(!isFocusWidget);
   const [user, setUser] = useState<User | null>(null);
   const [theme, setTheme] = useState<ThemeId>("abyss-current");
   const [openAtLogin, setOpenAtLogin] = useState(true);
   const [workspace, setWorkspace] = useState<Workspace>(emptyWorkspace());
   const [page, setPage] = useState("helm");
   const [notice, setNotice] = useState("");
+  const [autoCrawlEnabled, setAutoCrawlEnabled] = useState(false);
+  const [autoCrawlUrl, setAutoCrawlUrl] = useState("");
+  const [autoCrawlLastRun, setAutoCrawlLastRun] = useState<number | null>(null);
+  const [autoCrawlStatus, setAutoCrawlStatus] = useState("");
+  const [autoCrawling, setAutoCrawling] = useState(false);
+
+  const userRef = useRef<User | null>(null);
+  const workspaceRef = useRef<Workspace>(workspace);
+  const autoCrawlUrlRef = useRef<string>(autoCrawlUrl);
+  useEffect(() => {
+    userRef.current = user;
+  }, [user]);
+  useEffect(() => {
+    workspaceRef.current = workspace;
+  }, [workspace]);
+  useEffect(() => {
+    autoCrawlUrlRef.current = autoCrawlUrl;
+  }, [autoCrawlUrl]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -227,6 +254,10 @@ export default function App() {
         const settings = await api().invoke("settings:get");
         if (settings?.theme && THEMES.some((t) => t.id === settings.theme)) setTheme(settings.theme);
         setOpenAtLogin(settings?.openAtLogin !== false);
+        setAutoCrawlEnabled(Boolean(settings?.autoCrawlEnabled));
+        setAutoCrawlUrl(settings?.autoCrawlUrl || "");
+        setAutoCrawlLastRun(settings?.autoCrawlLastRun || null);
+        setAutoCrawlStatus(settings?.autoCrawlLastStatus || "");
         const session = await api().invoke("auth:session");
         if (session) {
           setUser(session);
@@ -244,9 +275,100 @@ export default function App() {
     return () => clearTimeout(t);
   }, []);
 
+  async function runAutoCrawl(targetUrlOverride?: string) {
+    const activeUser = userRef.current;
+    const currentWs = workspaceRef.current;
+    const rawTarget = (targetUrlOverride || autoCrawlUrlRef.current || currentWs.lms.portalUrl || "").trim();
+    if (!activeUser || !rawTarget) return;
+    const targetUrl = rawTarget.startsWith("http") ? rawTarget : `https://${rawTarget}`;
+    setAutoCrawling(true);
+    try {
+      const result = await api().invoke("crawl:background", {
+        url: targetUrl,
+        script: UNIVERSAL_CRAWLER_SCRIPT
+      });
+      if (result?.skipped) return;
+
+      const rawTasks = result?.tasks || [];
+      const finalUrl = String(result?.finalUrl || targetUrl).toLowerCase();
+      const pageTitle = String(result?.title || "");
+      const isLogin =
+        !rawTasks.length &&
+        (finalUrl.includes("login") ||
+          finalUrl.includes("signin") ||
+          finalUrl.includes("accounts.google") ||
+          /sign in|login/i.test(pageTitle));
+
+      const now = Date.now();
+      let statusMsg = "";
+
+      if (isLogin) {
+        statusMsg = "Skipped: LMS requires sign-in in Study Browser.";
+      } else if (!rawTasks.length) {
+        statusMsg = `Checked ${new URL(targetUrl).hostname} — no new assignments found.`;
+      } else {
+        const host = new URL(targetUrl).hostname.toLowerCase();
+        const defaultSubject = host.includes("classroom")
+          ? "Google Classroom"
+          : host.includes("toddle")
+          ? "Toddle LMS"
+          : host.includes("canvas")
+          ? "Canvas LMS"
+          : host.includes("managebac")
+          ? "ManageBac"
+          : host || "Academic Page";
+        const ranked = rankAndEnrichWebTasks(rawTasks, defaultSubject);
+        const existingTitles = new Set(currentWs.tasks.map((t) => t.title.toLowerCase().trim()));
+        const newTasks = ranked.filter((t) => !existingTitles.has(t.title.toLowerCase().trim()));
+
+        if (newTasks.length > 0) {
+          const nextWs = {
+            ...currentWs,
+            tasks: [...currentWs.tasks, ...newTasks]
+          };
+          await persist(nextWs);
+          const msg = `Imported ${newTasks.length} new assignment${newTasks.length === 1 ? "" : "s"} from ${host}.`;
+          statusMsg = msg;
+          api().invoke("notify:show", { title: "Meredian · Auto-Crawl", body: msg }).catch(() => undefined);
+        } else {
+          statusMsg = `Checked ${host} — all ${ranked.length} assignment${ranked.length === 1 ? "" : "s"} already synced.`;
+        }
+      }
+
+      setAutoCrawlLastRun(now);
+      setAutoCrawlStatus(statusMsg);
+      api()
+        .invoke("settings:set", {
+          autoCrawlLastRun: now,
+          autoCrawlLastStatus: statusMsg
+        })
+        .catch(() => undefined);
+    } catch (err) {
+      const now = Date.now();
+      const errMsg = err instanceof Error ? err.message : "Auto-crawl failed.";
+      setAutoCrawlLastRun(now);
+      setAutoCrawlStatus(`Error: ${errMsg}`);
+      api()
+        .invoke("settings:set", {
+          autoCrawlLastRun: now,
+          autoCrawlLastStatus: `Error: ${errMsg}`
+        })
+        .catch(() => undefined);
+    } finally {
+      setAutoCrawling(false);
+    }
+  }
+
   useEffect(() => {
     if (!window.meredian) return;
-    return window.meredian.on("notice", (data) => setNotice(`${data.title}: ${data.body}`));
+    const offNotice = window.meredian.on("notice", (data) => setNotice(`${data.title}: ${data.body}`));
+    const offAutoCrawl = window.meredian.on("auto-crawl:trigger", (data) => {
+      runAutoCrawl(data?.url);
+    });
+    return () => {
+      offNotice();
+      offAutoCrawl();
+    };
   }, []);
 
   async function persist(next: Workspace) {
@@ -274,6 +396,10 @@ export default function App() {
       lms: { provider: lmsOption?.id || prev.lms.provider, portalUrl: url }
     }));
     setPage("passage");
+  }
+
+  if (isFocusWidget) {
+    return <FocusFloatingWidget />;
   }
 
   if (boot) {
@@ -364,6 +490,66 @@ export default function App() {
         workspace={workspace}
         theme={theme}
         openAtLogin={openAtLogin}
+        autoCrawlEnabled={autoCrawlEnabled}
+        autoCrawlUrl={autoCrawlUrl || workspace.lms.portalUrl || "https://classroom.google.com"}
+        autoCrawlLastRun={autoCrawlLastRun}
+        autoCrawlStatus={autoCrawlStatus}
+        autoCrawling={autoCrawling}
+        onAutoCrawlToggle={async (enabled, targetUrl) => {
+          const cleanUrl = (targetUrl || autoCrawlUrl || workspace.lms.portalUrl || "https://classroom.google.com").trim();
+          const normalized = cleanUrl.startsWith("http") ? cleanUrl : `https://${cleanUrl}`;
+          setAutoCrawlEnabled(enabled);
+          setAutoCrawlUrl(normalized);
+          if (enabled) {
+            try {
+              const host = new URL(normalized).hostname.toLowerCase();
+              const perms = workspace.crawlPermissions || [
+                "classroom.google.com",
+                "web.toddleapp.com",
+                "canvas.instructure.com",
+                "managebac.com",
+                "mail.google.com",
+                "google.com"
+              ];
+              if (host && !perms.some((d) => host === d || host.endsWith(`.${d}`))) {
+                await persist({ ...workspace, crawlPermissions: [...perms, host] });
+              }
+            } catch {
+              /* invalid URL handled in Settings UI */
+            }
+          }
+          await api().invoke("settings:set", {
+            autoCrawlEnabled: enabled,
+            autoCrawlUrl: normalized,
+            autoCrawlIntervalMinutes: 30
+          });
+        }}
+        onAutoCrawlUrlSave={async (targetUrl) => {
+          const cleanUrl = targetUrl.trim();
+          const normalized = cleanUrl.startsWith("http") ? cleanUrl : `https://${cleanUrl}`;
+          setAutoCrawlUrl(normalized);
+          try {
+            const host = new URL(normalized).hostname.toLowerCase();
+            const perms = workspace.crawlPermissions || [
+              "classroom.google.com",
+              "web.toddleapp.com",
+              "canvas.instructure.com",
+              "managebac.com",
+              "mail.google.com",
+              "google.com"
+            ];
+            if (host && !perms.some((d) => host === d || host.endsWith(`.${d}`))) {
+              await persist({ ...workspace, crawlPermissions: [...perms, host] });
+            }
+          } catch {
+            /* keep URL */
+          }
+          await api().invoke("settings:set", {
+            autoCrawlUrl: normalized,
+            autoCrawlIntervalMinutes: 30
+          });
+        }}
+        onRunAutoCrawlNow={(targetUrl) => runAutoCrawl(targetUrl)}
         onUserUpdate={(updated) => setUser(updated)}
         onTheme={changeTheme}
         onPersist={persist}
@@ -656,6 +842,34 @@ function Helm({
   const diffCounts = [1, 2, 3, 4, 5].map((d) => openTasks.filter((t) => (t.difficulty || 3) === d).length);
   const diffColors = ["var(--ok)", "#38bdf8", "var(--warn)", "#fb923c", "var(--danger)"];
 
+  const [hoveredTask, setHoveredTask] = useState<Task | null>(null);
+  const toLocalDayKey = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const todayKey = toLocalDayKey(new Date());
+  const [selectedDay, setSelectedDay] = useState<string>(todayKey);
+  const [selY, selM, selD] = selectedDay.split("-").map(Number);
+  const selectedDateObj = selY && selM && selD ? new Date(selY, selM - 1, selD) : new Date();
+  const isViewingToday = selectedDay === todayKey;
+  const selectedDateLabel = selectedDateObj.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric"
+  });
+  const shiftSelectedDay = (delta: number) => {
+    const next = new Date(selectedDateObj);
+    next.setDate(next.getDate() + delta);
+    setSelectedDay(toLocalDayKey(next));
+  };
+  const dayTasks = workspace.tasks
+    .filter((t) => !t.noDueDate && isValidDate(t.due) && sameDay(new Date(t.due), selectedDateObj))
+    .sort((a, b) => {
+      if (a.done !== b.done) return a.done ? 1 : -1;
+      const timeDiff = +new Date(a.due) - +new Date(b.due);
+      if (timeDiff !== 0) return timeDiff;
+      return (b.difficulty || 3) - (a.difficulty || 3);
+    });
+  const dayDoneCount = dayTasks.filter((t) => t.done).length;
+  const dayOpenMinutes = dayTasks.filter((t) => !t.done).reduce((s, t) => s + (t.lengthMinutes || 0), 0);
+
   return (
     <>
       <div className="topbar">
@@ -678,7 +892,116 @@ function Helm({
         </div>
       </div>
       <div className="grid cards">
-        <div className="panel card">
+        <div className="grid" style={{ gap: 16 }}>
+          <div className="panel card">
+            <div className="card-head" style={{ flexWrap: "wrap", gap: 10 }}>
+              <div className="card-title-wrap">
+                <div className="card-icon">
+                  <CalendarDays size={16} />
+                </div>
+                <div>
+                  <h3 style={{ margin: 0 }}>
+                    {isViewingToday ? "Today's Assignments" : `Assignments · ${selectedDateLabel}`}
+                  </h3>
+                  {dayTasks.length > 0 && (
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      {dayOpenMinutes > 0 ? `${dayOpenMinutes} min remaining` : "All caught up for this day"}
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  className="btn tiny ghost"
+                  title="Previous day"
+                  onClick={() => shiftSelectedDay(-1)}
+                  style={{ padding: "5px 8px" }}
+                >
+                  <ArrowLeft size={13} />
+                </button>
+                <input
+                  type="date"
+                  value={selectedDay}
+                  aria-label="Select day for assignments"
+                  onChange={(e) => {
+                    if (e.target.value) setSelectedDay(e.target.value);
+                  }}
+                  style={{
+                    fontSize: 12,
+                    padding: "4px 8px",
+                    borderRadius: 8,
+                    border: "1px solid var(--line)",
+                    background: "var(--panel-solid)",
+                    color: "var(--ink)"
+                  }}
+                />
+                <button
+                  className="btn tiny ghost"
+                  title="Next day"
+                  onClick={() => shiftSelectedDay(1)}
+                  style={{ padding: "5px 8px" }}
+                >
+                  <ArrowRight size={13} />
+                </button>
+                {!isViewingToday && (
+                  <button className="btn tiny ghost" onClick={() => setSelectedDay(todayKey)}>
+                    Today
+                  </button>
+                )}
+                <span className="pill">
+                  {dayTasks.length === 0 ? "0 due" : `${dayDoneCount}/${dayTasks.length} done`}
+                </span>
+              </div>
+            </div>
+            {dayTasks.length === 0 && (
+              <div className="empty-state" style={{ padding: "22px 16px" }}>
+                <div className="empty-state-icon">
+                  <CalendarDays size={18} />
+                </div>
+                <b style={{ display: "block", fontSize: 14, marginBottom: 4 }}>
+                  Nothing due on {isViewingToday ? "today" : selectedDateLabel}
+                </b>
+                <p className="muted" style={{ margin: 0, fontSize: 13 }}>
+                  Use the date arrows above to check another day's assignments.
+                </p>
+              </div>
+            )}
+            {dayTasks.map((task) => (
+              <div
+                className={`task-row diff-${task.difficulty || 3}`}
+                key={`day-${task.id}`}
+                onMouseEnter={() => setHoveredTask(task)}
+                style={task.done ? { opacity: 0.65 } : undefined}
+              >
+                <div>
+                  <b style={task.done ? { textDecoration: "line-through" } : undefined}>{task.title}</b>
+                  <div className="muted" style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 2, flexWrap: "wrap" }}>
+                    <span>{task.subject}</span>
+                    <span>·</span>
+                    <span>{formatTime(task.due) || "Due today"}</span>
+                    <span>·</span>
+                    <span>{task.lengthMinutes || 45}m</span>
+                    <span className={`pill-source source-${task.source || "personal"}`}>
+                      {task.source === "gmail" ? "Gmail" : task.source === "lms" ? "LMS" : task.source}
+                    </span>
+                  </div>
+                </div>
+                <span className={`pill diff-${task.difficulty}`}>D{task.difficulty}</span>
+                <button
+                  className="btn tiny ghost"
+                  onClick={() =>
+                    onPersist({
+                      ...workspace,
+                      tasks: workspace.tasks.map((t) => (t.id === task.id ? { ...t, done: !t.done } : t))
+                    })
+                  }
+                >
+                  {task.done ? "Undo" : "Done"}
+                </button>
+              </div>
+            ))}
+          </div>
+          <div className="panel card">
           <div className="card-head">
             <div className="card-title-wrap">
               <div className="card-icon">
@@ -702,7 +1025,11 @@ function Helm({
             </div>
           )}
           {upcoming.map((task) => (
-            <div className={`task-row diff-${task.difficulty || 3}`} key={task.id}>
+            <div
+              className={`task-row diff-${task.difficulty || 3}`}
+              key={task.id}
+              onMouseEnter={() => setHoveredTask(task)}
+            >
               <div>
                 <b>{task.title}</b>
                 <div className="muted" style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 2, flexWrap: "wrap" }}>
@@ -735,6 +1062,78 @@ function Helm({
               </button>
             </div>
           ))}
+          {hoveredTask && (
+            <div className="task-hover-card">
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, marginBottom: 6 }}>
+                <b style={{ fontSize: 14, lineHeight: 1.35 }}>{hoveredTask.title}</b>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                  <span className={`pill diff-${hoveredTask.difficulty || 3}`}>D{hoveredTask.difficulty || 3}</span>
+                  <button
+                    className="linkish"
+                    title="Dismiss preview"
+                    onClick={() => setHoveredTask(null)}
+                    style={{ padding: 2 }}
+                  >
+                    <X size={14} color="var(--muted)" />
+                  </button>
+                </div>
+              </div>
+              <div className="muted" style={{ fontSize: 12, display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+                <span>{hoveredTask.subject}</span>
+                <span>·</span>
+                <span>
+                  {hoveredTask.noDueDate || !hoveredTask.due
+                    ? "No Due Date"
+                    : `${formatDay(hoveredTask.due)} ${formatTime(hoveredTask.due)}`}
+                </span>
+                <span>·</span>
+                <span>{hoveredTask.lengthMinutes || 45} min focus</span>
+                {hoveredTask.points && <span>· {hoveredTask.points} pts</span>}
+              </div>
+              {(hoveredTask.gradeType || hoveredTask.rubricCriterion) && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+                  {hoveredTask.gradeType && (
+                    <span className="pill" style={{ fontSize: 10 }}>{hoveredTask.gradeType}</span>
+                  )}
+                  {hoveredTask.rubricCriterion && (
+                    <span className="pill" style={{ fontSize: 10, borderColor: "var(--accent)", color: "var(--accent)" }}>
+                      {hoveredTask.rubricCriterion}
+                    </span>
+                  )}
+                </div>
+              )}
+              <p className="muted" style={{ fontSize: 12, lineHeight: 1.45, margin: "0 0 10px", maxHeight: 88, overflowY: "auto" }}>
+                {hoveredTask.notes?.trim() || "No extra assignment notes captured yet."}
+              </p>
+              <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+                <button
+                  className="btn tiny ghost"
+                  onClick={() => {
+                    const subj = hoveredTask.subject.toLowerCase();
+                    if (subj.includes("toddle")) onOpenToddle();
+                    else if (hoveredTask.source === "gmail") onOpenGmail();
+                    else onOpenClassroom();
+                    setHoveredTask(null);
+                  }}
+                >
+                  <ExternalLink size={12} /> Open Portal
+                </button>
+                <button
+                  className="btn tiny"
+                  onClick={() => {
+                    onPersist({
+                      ...workspace,
+                      tasks: workspace.tasks.map((t) => (t.id === hoveredTask.id ? { ...t, done: true } : t))
+                    });
+                    setHoveredTask(null);
+                  }}
+                >
+                  <Check size={12} /> Mark Done
+                </button>
+              </div>
+            </div>
+          )}
+          </div>
         </div>
         <div className="grid" style={{ gap: 16 }}>
           <div className="panel card">
@@ -858,6 +1257,8 @@ function Passage({
   const [focusOnly, setFocusOnly] = useState(false);
   const [copiedGmail, setCopiedGmail] = useState(false);
   const [crawling, setCrawling] = useState(false);
+  const [glanceOpen, setGlanceOpen] = useState(false);
+  const openTasks = workspace.tasks.filter((t) => !t.done).slice(0, 8);
   const [crawlModal, setCrawlModal] = useState<{
     open: boolean;
     tasks: RankedAcademicTask[];
@@ -1065,6 +1466,64 @@ function Passage({
           <h1>Study Browser</h1>
         </div>
         <div className="row" style={{ flex: "0 0 auto", gap: 10, alignItems: "center" }}>
+          <div
+            className="study-glance-wrap"
+            onMouseEnter={() => setGlanceOpen(true)}
+            onMouseLeave={() => setGlanceOpen(false)}
+          >
+            <span className="pill" style={{ cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 6 }}>
+              <CheckCircle2 size={13} color="var(--accent)" />
+              {workspace.tasks.filter((t) => !t.done).length} Open Tasks
+            </span>
+            {glanceOpen && (
+              <div className="study-glance-menu">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
+                  <b style={{ fontSize: 12 }}>Upcoming Assignments</b>
+                  <button className="linkish" style={{ fontSize: 11 }} onClick={onGoToCalendar}>
+                    View Calendar
+                  </button>
+                </div>
+                {openTasks.length === 0 ? (
+                  <p className="muted" style={{ fontSize: 12, margin: 0 }}>All caught up! No open assignments.</p>
+                ) : (
+                  openTasks.map((t) => (
+                    <div
+                      key={t.id}
+                      style={{
+                        display: "flex",
+                        alignItems: "flex-start",
+                        gap: 8,
+                        padding: "6px 4px",
+                        borderBottom: "1px solid var(--line)"
+                      }}
+                    >
+                      <button
+                        className="linkish"
+                        title="Mark done"
+                        onClick={() =>
+                          onPersist({
+                            ...workspace,
+                            tasks: workspace.tasks.map((item) => (item.id === t.id ? { ...item, done: true } : item))
+                          })
+                        }
+                      >
+                        <Circle size={14} color="var(--muted)" />
+                      </button>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontSize: 12, fontWeight: 600, lineHeight: 1.3 }}>{t.title}</div>
+                        <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                          {t.subject} · {t.noDueDate || !t.due ? "No Due Date" : formatDay(t.due)}
+                        </div>
+                      </div>
+                      <span className={`pill diff-${t.difficulty || 3}`} style={{ fontSize: 10, padding: "1px 6px" }}>
+                        D{t.difficulty || 3}
+                      </span>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
+          </div>
           {currentDomain && (
             isPermitted ? (
               <span className="crawl-permission-badge" title={`Meredian has permission to crawl ${currentDomain}`}>
@@ -1367,6 +1826,105 @@ function isStudyUrl(url: string, portal: string) {
   }
 }
 
+function FocusFloatingWidget() {
+  const [mode, setMode] = useState<"pomodoro" | "timer" | "stopwatch">("pomodoro");
+  const [remainingMs, setRemainingMs] = useState(25 * 60 * 1000);
+  const [running, setRunning] = useState(false);
+
+  useEffect(() => {
+    document.body.style.background = "transparent";
+    document.documentElement.style.background = "transparent";
+    api()
+      .invoke("focus:get")
+      .then((state: { mode?: "pomodoro" | "timer" | "stopwatch"; remainingMs?: number; running?: boolean }) => {
+        if (!state) return;
+        if (state.mode) setMode(state.mode);
+        if (typeof state.remainingMs === "number" && (state.remainingMs > 0 || state.mode === "stopwatch" || state.running)) {
+          setRemainingMs(state.remainingMs);
+        }
+        if (typeof state.running === "boolean") setRunning(state.running);
+      })
+      .catch(() => undefined);
+
+    if (!window.meredian) return;
+    return window.meredian.on(
+      "focus:tick",
+      (state: { mode?: "pomodoro" | "timer" | "stopwatch"; remainingMs?: number; running?: boolean }) => {
+        if (state.mode) setMode(state.mode);
+        if (typeof state.remainingMs === "number") setRemainingMs(state.remainingMs);
+        if (typeof state.running === "boolean") setRunning(state.running);
+      }
+    );
+  }, []);
+
+  const totalSec = Math.floor(Math.max(0, remainingMs) / 1000);
+  const mm = String(Math.floor(totalSec / 60)).padStart(2, "0");
+  const ss = String(totalSec % 60).padStart(2, "0");
+  const modeLabel = mode === "pomodoro" ? "Pomodoro" : mode === "timer" ? "Deep Block" : "Stopwatch";
+
+  function toggleRun() {
+    const nextRunning = !running;
+    setRunning(nextRunning);
+    api()
+      .invoke("focus:set", {
+        active: true,
+        mode,
+        remainingMs,
+        running: nextRunning
+      })
+      .catch(() => undefined);
+  }
+
+  function resetTimer() {
+    const defaultMs = mode === "pomodoro" ? 25 * 60 * 1000 : mode === "timer" ? 50 * 60 * 1000 : 0;
+    setRunning(false);
+    setRemainingMs(defaultMs);
+    api()
+      .invoke("focus:set", {
+        active: true,
+        mode,
+        remainingMs: defaultMs,
+        running: false
+      })
+      .catch(() => undefined);
+  }
+
+  return (
+    <div className="focus-widget-shell">
+      <div className="focus-widget-drag">
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <Timer size={13} color="var(--accent)" />
+          <span style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.04em", textTransform: "uppercase", color: "var(--muted)" }}>
+            {modeLabel}
+          </span>
+        </div>
+        <button
+          className="linkish focus-widget-nodrag"
+          title="Close floating timer"
+          onClick={() => api().invoke("focus:close-popout").catch(() => undefined)}
+          style={{ padding: 2 }}
+        >
+          <X size={14} color="var(--muted)" />
+        </button>
+      </div>
+
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+        <div style={{ fontSize: 32, fontWeight: 700, fontVariantNumeric: "tabular-nums", letterSpacing: "-0.02em" }}>
+          {mm}:{ss}
+        </div>
+        <div className="focus-widget-nodrag" style={{ display: "flex", gap: 6 }}>
+          <button className="btn tiny" onClick={toggleRun} title={running ? "Pause" : "Start"}>
+            {running ? <Pause size={13} /> : <Play size={13} />}
+          </button>
+          <button className="btn tiny ghost" onClick={resetTimer} title="Reset">
+            <RotateCw size={13} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function Focus() {
   const [mode, setMode] = useState<"pomodoro" | "timer" | "stopwatch">("pomodoro");
   const [remaining, setRemaining] = useState(25 * 60);
@@ -1427,16 +1985,34 @@ function Focus() {
 
   useEffect(() => {
     if (!window.meredian) return;
-    const offTick = window.meredian.on("focus:tick", (state: { remainingMs: number; running: boolean }) => {
-      if (typeof state.remainingMs === "number") {
-        setRemaining(Math.floor(state.remainingMs / 1000));
+    api()
+      .invoke("focus:get")
+      .then((state: { mode?: "pomodoro" | "timer" | "stopwatch"; remainingMs?: number; running?: boolean }) => {
+        if (!state) return;
+        if (state.mode) setMode(state.mode);
+        if (typeof state.remainingMs === "number" && state.remainingMs >= 0) {
+          setRemaining(Math.floor(state.remainingMs / 1000));
+        }
+        if (typeof state.running === "boolean") setRunning(state.running);
+      })
+      .catch(() => undefined);
+
+    const offTick = window.meredian.on(
+      "focus:tick",
+      (state: { mode?: "pomodoro" | "timer" | "stopwatch"; remainingMs: number; running: boolean }) => {
+        if (state.mode && state.mode !== mode) setMode(state.mode);
+        if (typeof state.remainingMs === "number") {
+          setRemaining(Math.floor(state.remainingMs / 1000));
+        }
+        if (typeof state.running === "boolean" && state.running !== running) {
+          if (!state.running && running && state.remainingMs <= 0 && mode !== "stopwatch") {
+            setCompletedWatches((c) => c + 1);
+            playFocusChime();
+          }
+          setRunning(state.running);
+        }
       }
-      if (state.running === false && running && state.remainingMs <= 0 && mode !== "stopwatch") {
-        setRunning(false);
-        setCompletedWatches((c) => c + 1);
-        playFocusChime();
-      }
-    });
+    );
     const offHit = window.meredian.on("focus:blocked", (data: { apps?: string[] }) => setHits(data.apps || []));
     return () => {
       offTick();
@@ -1479,8 +2055,20 @@ function Focus() {
           </span>
           <h1>Focus Timer</h1>
         </div>
-        <div className="pill" style={{ fontSize: 12, padding: "6px 12px" }}>
-          Completed sessions today: <b style={{ color: "var(--accent)", marginLeft: 4 }}>{completedWatches}</b>
+        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          <button
+            className="btn tiny"
+            onClick={() => {
+              pushFocus({ active: true });
+              api().invoke("focus:popout").catch(() => undefined);
+            }}
+            title="Keep timer visible above Chrome and other apps"
+          >
+            <ExternalLink size={13} /> Pop Out Floating Timer
+          </button>
+          <div className="pill" style={{ fontSize: 12, padding: "6px 12px" }}>
+            Completed sessions today: <b style={{ color: "var(--accent)", marginLeft: 4 }}>{completedWatches}</b>
+          </div>
         </div>
       </div>
       <div className="grid cards">
@@ -3058,6 +3646,14 @@ function Settings({
   workspace,
   theme,
   openAtLogin,
+  autoCrawlEnabled,
+  autoCrawlUrl,
+  autoCrawlLastRun,
+  autoCrawlStatus,
+  autoCrawling,
+  onAutoCrawlToggle,
+  onAutoCrawlUrlSave,
+  onRunAutoCrawlNow,
   onUserUpdate,
   onTheme,
   onPersist,
@@ -3069,6 +3665,14 @@ function Settings({
   workspace: Workspace;
   theme: ThemeId;
   openAtLogin: boolean;
+  autoCrawlEnabled: boolean;
+  autoCrawlUrl: string;
+  autoCrawlLastRun: number | null;
+  autoCrawlStatus: string;
+  autoCrawling: boolean;
+  onAutoCrawlToggle: (enabled: boolean, targetUrl: string) => void;
+  onAutoCrawlUrlSave: (targetUrl: string) => void;
+  onRunAutoCrawlNow: (targetUrl: string) => void;
   onUserUpdate: (u: User) => void;
   onTheme: (id: ThemeId) => void;
   onPersist: (w: Workspace) => void;
@@ -3081,6 +3685,11 @@ function Settings({
   const [schoolGmail, setSchoolGmail] = useState(user.schoolGmail || user.email);
   const [profileMsg, setProfileMsg] = useState("");
   const [newDomain, setNewDomain] = useState("");
+  const [crawlTargetInput, setCrawlTargetInput] = useState(autoCrawlUrl);
+
+  useEffect(() => {
+    setCrawlTargetInput(autoCrawlUrl);
+  }, [autoCrawlUrl]);
 
   const crawlPermissions = workspace.crawlPermissions || [
     "classroom.google.com",
@@ -3220,6 +3829,85 @@ function Settings({
               </button>
             </div>
           </div>
+        </div>
+      </div>
+
+      {/* Automated 30-Minute LMS & Web Crawler */}
+      <div className="panel card" style={{ marginBottom: 20 }}>
+        <div className="card-head" style={{ marginBottom: 8 }}>
+          <div className="card-title-wrap">
+            <div className="card-icon">
+              <Globe size={16} />
+            </div>
+            <h3 style={{ margin: 0 }}>Automatic 30-Minute LMS & Web Crawler</h3>
+          </div>
+          <span className="pill">{autoCrawlEnabled ? "Every 30 min" : "Off"}</span>
+        </div>
+        <p className="muted" style={{ fontSize: 13, margin: "4px 0 12px" }}>
+          Automatically scan your chosen LMS or web application every 30 minutes in a sandboxed background view and import new assignments without duplicating existing tasks.
+        </p>
+
+        <label className={`toggle-row ${autoCrawlEnabled ? "on" : ""}`} style={{ marginBottom: 14 }}>
+          <div>
+            <b style={{ fontSize: 13, display: "block" }}>Enable automatic 30-minute crawl</b>
+            <span className="muted" style={{ fontSize: 12 }}>
+              Runs quietly while Meredian is unlocked (even when minimized to the system tray)
+            </span>
+          </div>
+          <div className="toggle-switch" />
+          <input
+            type="checkbox"
+            checked={autoCrawlEnabled}
+            onChange={(e) => onAutoCrawlToggle(e.target.checked, crawlTargetInput)}
+          />
+        </label>
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+          {LMS_OPTIONS.filter((opt) => opt.id !== "custom").map((opt) => {
+            const active = crawlTargetInput.trim().toLowerCase().startsWith(opt.url.toLowerCase());
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                className={`btn tiny ${active ? "" : "ghost"}`}
+                onClick={() => {
+                  setCrawlTargetInput(opt.url);
+                  onAutoCrawlUrlSave(opt.url);
+                }}
+              >
+                {opt.name}
+              </button>
+            );
+          })}
+        </div>
+
+        <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+          <input
+            className="box-input"
+            placeholder="https://classroom.google.com or custom web app URL"
+            value={crawlTargetInput}
+            onChange={(e) => setCrawlTargetInput(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && onAutoCrawlUrlSave(crawlTargetInput)}
+            style={{ flex: 1 }}
+          />
+          <button className="btn tiny ghost" type="button" onClick={() => onAutoCrawlUrlSave(crawlTargetInput)}>
+            Save URL
+          </button>
+          <button
+            className="btn tiny"
+            type="button"
+            disabled={autoCrawling || !crawlTargetInput.trim()}
+            onClick={() => onRunAutoCrawlNow(crawlTargetInput)}
+          >
+            <RotateCw size={13} /> {autoCrawling ? "Crawling..." : "Crawl Now"}
+          </button>
+        </div>
+
+        <div className="muted" style={{ fontSize: 12, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+          <span>{autoCrawlStatus || "Not run yet. Sign in to your LMS inside Study Browser first."}</span>
+          {autoCrawlLastRun && (
+            <span>Last run: {new Date(autoCrawlLastRun).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>
+          )}
         </div>
       </div>
 

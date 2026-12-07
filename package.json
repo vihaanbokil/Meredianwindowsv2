@@ -63,7 +63,8 @@
           ]
         }
       ],
-      "artifactName": "Meredian-${version}-${os}-${arch}.${ext}"
+      "artifactName": "Meredian-${version}-${os}-${arch}.${ext}",
+      "icon": "electron/icon.ico"
     },
     "nsis": {
       "oneClick": false,

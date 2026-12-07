@@ -23,6 +23,9 @@ const CHROME_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
 app.userAgentFallback = CHROME_USER_AGENT;
+if (process.platform === "win32") {
+  app.setAppUserModelId("com.meredian.desktop");
+}
 
 app.on("web-contents-created", (_event, contents) => {
   contents.setUserAgent(CHROME_USER_AGENT);
@@ -51,12 +54,23 @@ app.on("browser-window-created", (_event, win) => {
 });
 
 let mainWindow;
+let focusWidgetWindow = null;
 let tray;
 let isQuitting = false;
 let hotkeyProcess = null;
 let session = null;
 let reminderTimer;
 let focusTimer;
+let autoCrawlTimer;
+let autoCrawlInFlight = false;
+const DEFAULT_CRAWL_PERMISSIONS = [
+  "classroom.google.com",
+  "web.toddleapp.com",
+  "canvas.instructure.com",
+  "managebac.com",
+  "mail.google.com",
+  "google.com"
+];
 let focusState = {
   active: false,
   mode: "pomodoro",
@@ -127,6 +141,7 @@ function createWindow() {
     minHeight: 740,
     backgroundColor: "#041525",
     title: "Meredian",
+    icon: path.join(__dirname, process.platform === "win32" ? "icon.ico" : "icon.png"),
     autoHideMenuBar: true,
     show: true,
     webPreferences: {
@@ -208,6 +223,53 @@ function sendToWindow(channel, payload) {
   }
 }
 
+function broadcastFocus(channel, payload) {
+  sendToWindow(channel, payload);
+  if (focusWidgetWindow && !focusWidgetWindow.isDestroyed()) {
+    focusWidgetWindow.webContents.send(channel, payload);
+  }
+}
+
+function createFocusWidgetWindow() {
+  if (focusWidgetWindow && !focusWidgetWindow.isDestroyed()) {
+    focusWidgetWindow.show();
+    focusWidgetWindow.focus();
+    return;
+  }
+  focusWidgetWindow = new BrowserWindow({
+    width: 280,
+    height: 126,
+    alwaysOnTop: true,
+    frame: false,
+    transparent: true,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    skipTaskbar: false,
+    backgroundColor: "#00000000",
+    title: "Meredian Focus",
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false
+    }
+  });
+  focusWidgetWindow.setAlwaysOnTop(true, "floating");
+
+  const dist = uiIndex();
+  const useVite = process.env.MEREDIAN_DEV === "1" || process.argv.includes("--dev");
+  if (useVite || !fs.existsSync(dist)) {
+    focusWidgetWindow.loadURL("http://127.0.0.1:5173/?focusWidget=1");
+  } else {
+    focusWidgetWindow.loadFile(dist, { query: { focusWidget: "1" } });
+  }
+
+  focusWidgetWindow.on("closed", () => {
+    focusWidgetWindow = null;
+  });
+}
+
 function notify(title, body) {
   if (!Notification.isSupported()) return;
   const toast = new Notification({ title, body, silent: false });
@@ -272,11 +334,11 @@ function tickFocus() {
   } else {
     focusState.remainingMs = Math.max(0, focusState.remainingMs - 1000);
   }
-  sendToWindow("focus:tick", { ...focusState });
+  broadcastFocus("focus:tick", { ...focusState });
   if (focusState.mode !== "stopwatch" && focusState.remainingMs <= 0) {
     focusState.running = false;
     notify("Focus Timer complete", "Your focus session is complete. Take a short break.");
-    sendToWindow("focus:tick", { ...focusState });
+    broadcastFocus("focus:tick", { ...focusState });
   }
   if (focusState.blockedApps?.length) {
     const list = focusState.blockedApps.map((n) => n.toLowerCase());
@@ -299,34 +361,10 @@ function tickFocus() {
 }
 
 function createTray() {
-  const size = 16;
-  const buf = Buffer.alloc(size * size * 4);
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const idx = (y * size + x) * 4;
-      const dx = x - 7.5;
-      const dy = y - 7.5;
-      const r = Math.sqrt(dx * dx + dy * dy);
-      if (r <= 7.2) {
-        const isRing = r >= 5.2 && r <= 6.8;
-        const isDiamond = Math.abs(dx) * 1.8 + Math.abs(dy) <= 4.8;
-        if (isRing || isDiamond) {
-          // Cyan accent (#3ec6e0) in BGRA order for Electron Windows bitmap
-          buf[idx] = 224;
-          buf[idx + 1] = 198;
-          buf[idx + 2] = 62;
-          buf[idx + 3] = 255;
-        } else {
-          // Deep navy (#03111f)
-          buf[idx] = 31;
-          buf[idx + 1] = 17;
-          buf[idx + 2] = 3;
-          buf[idx + 3] = 255;
-        }
-      }
-    }
-  }
-  const image = nativeImage.createFromBitmap(buf, { width: size, height: size });
+  const trayPath = path.join(__dirname, "tray.png");
+  const image = fs.existsSync(trayPath)
+    ? nativeImage.createFromPath(trayPath)
+    : nativeImage.createFromPath(path.join(__dirname, "icon.png"));
   tray = new Tray(image);
   tray.setToolTip("Meredian · Win+Alt+M");
   tray.setContextMenu(
@@ -380,6 +418,7 @@ app.whenReady().then(() => {
   registerHelmHotkey();
   reminderTimer = setInterval(tickReminders, 30_000);
   focusTimer = setInterval(tickFocus, 1000);
+  autoCrawlTimer = setInterval(tickAutoCrawl, 60_000);
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
     else showHelm();
@@ -403,6 +442,11 @@ app.on("before-quit", () => {
   }
   clearInterval(reminderTimer);
   clearInterval(focusTimer);
+  clearInterval(autoCrawlTimer);
+  if (focusWidgetWindow && !focusWidgetWindow.isDestroyed()) {
+    focusWidgetWindow.destroy();
+    focusWidgetWindow = null;
+  }
 });
 
 function requireSession() {
@@ -664,9 +708,26 @@ ipcMain.handle("files:pick-downloads", async () => {
   });
 });
 
+ipcMain.handle("focus:get", () => {
+  return { ...focusState };
+});
+
 ipcMain.handle("focus:set", (_e, next) => {
   focusState = { ...focusState, ...next };
+  broadcastFocus("focus:tick", { ...focusState });
   return focusState;
+});
+
+ipcMain.handle("focus:popout", () => {
+  createFocusWidgetWindow();
+  return true;
+});
+
+ipcMain.handle("focus:close-popout", () => {
+  if (focusWidgetWindow && !focusWidgetWindow.isDestroyed()) {
+    focusWidgetWindow.close();
+  }
+  return true;
 });
 
 ipcMain.handle("notify:show", (_e, payload) => {
@@ -679,6 +740,110 @@ ipcMain.handle("shell:open", (_e, url) => {
     shell.openExternal(url);
   }
   return true;
+});
+
+function isDomainPermitted(targetUrl) {
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase();
+  const ws = readJson("workspace.json", {});
+  const allowed = Array.isArray(ws.crawlPermissions) && ws.crawlPermissions.length
+    ? ws.crawlPermissions
+    : DEFAULT_CRAWL_PERMISSIONS;
+  return allowed.some((d) => {
+    const clean = String(d || "").toLowerCase().trim();
+    return clean && (host === clean || host.endsWith(`.${clean}`) || clean.includes(host));
+  });
+}
+
+function tickAutoCrawl() {
+  if (!session || autoCrawlInFlight) return;
+  const settings = readJson("settings.json", {});
+  if (!settings.autoCrawlEnabled || !settings.autoCrawlUrl) return;
+  const intervalMs = Math.max(5, Number(settings.autoCrawlIntervalMinutes || 30)) * 60 * 1000;
+  const lastRun = Number(settings.autoCrawlLastRun || 0);
+  if (Date.now() - lastRun < intervalMs) return;
+  sendToWindow("auto-crawl:trigger", { url: settings.autoCrawlUrl });
+}
+
+ipcMain.handle("crawl:background", async (_e, payload) => {
+  requireSession();
+  const targetUrl = String(payload?.url || "").trim();
+  const script = String(payload?.script || "");
+  if (!targetUrl || !script) {
+    throw new Error("Target URL and crawler script are required.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    throw new Error("Invalid crawl URL.");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Only HTTP and HTTPS URLs can be crawled.");
+  }
+  if (!isDomainPermitted(targetUrl)) {
+    throw new Error(`Domain "${parsed.hostname}" is not in Permitted Web Crawler Domains.`);
+  }
+  if (autoCrawlInFlight) {
+    return { skipped: true, reason: "A background crawl is already in progress." };
+  }
+
+  autoCrawlInFlight = true;
+  let crawlWin = null;
+  let timeoutId = null;
+
+  try {
+    crawlWin = new BrowserWindow({
+      show: false,
+      width: 1280,
+      height: 800,
+      webPreferences: {
+        partition: "persist:meredian-school-google",
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        userAgent: CHROME_USER_AGENT
+      }
+    });
+
+    await new Promise((resolve, reject) => {
+      timeoutId = setTimeout(() => {
+        reject(new Error("Background crawl timed out after 25 seconds."));
+      }, 25_000);
+
+      crawlWin.webContents.once("did-finish-load", () => {
+        setTimeout(resolve, 2500);
+      });
+      crawlWin.webContents.once("did-fail-load", (_ev, errorCode, errorDesc) => {
+        if (errorCode !== -3) {
+          reject(new Error(`Failed to load page (${errorDesc || errorCode}).`));
+        }
+      });
+      crawlWin.loadURL(targetUrl).catch(reject);
+    });
+
+    const finalUrl = crawlWin.webContents.getURL();
+    const pageTitle = crawlWin.webContents.getTitle();
+    const result = await crawlWin.webContents.executeJavaScript(script, true);
+    return {
+      skipped: false,
+      tasks: Array.isArray(result?.tasks) ? result.tasks : [],
+      title: result?.title || pageTitle || "",
+      finalUrl
+    };
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    if (crawlWin && !crawlWin.isDestroyed()) {
+      crawlWin.destroy();
+    }
+    autoCrawlInFlight = false;
+  }
 });
 
 ipcMain.handle("app:restart", () => {

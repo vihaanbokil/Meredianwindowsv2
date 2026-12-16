@@ -623,20 +623,6 @@ ipcMain.handle("vault:save", (_e, credentials) => {
   return true;
 });
 
-ipcMain.handle("patterns:list", () => {
-  const dir = path.join(backendDir(), "paper-patterns");
-  if (!fs.existsSync(dir)) return [];
-  return fs
-    .readdirSync(dir)
-    .filter((name) => name.endsWith(".md"))
-    .map((name) => {
-      const full = path.join(dir, name);
-      const markdown = fs.readFileSync(full, "utf8");
-      const title = markdown.split(/\r?\n/).find((line) => line.startsWith("# "))?.slice(2) || name;
-      return { id: name, title, markdown };
-    });
-});
-
 ipcMain.handle("files:save", async (_e, incoming) => {
   requireSession();
   const workspace = readJson("workspace.json", { files: [] });

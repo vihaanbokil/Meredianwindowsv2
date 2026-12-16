@@ -43,7 +43,6 @@ import {
   Waves,
   X
 } from "lucide-react";
-import { generatePaper } from "./lib/paperEngine";
 import { parseCsv, parseGmailText, parseIcs, rescheduleFromCurriculum } from "./lib/plan";
 import { formatDay, formatTime, isValidDate, monthMatrix, pad, reminderCopy, sameDay, toInputDate, uid } from "./lib/dates";
 import {
@@ -57,7 +56,6 @@ import {
   STUDY_PASSAGES,
   THEMES,
   type Credential,
-  type Pattern,
   type Task,
   type ThemeId,
   type User,
@@ -422,7 +420,7 @@ export default function App() {
             <p className="kicker">School Workspace</p>
             <h1 className="mark">Meredian</h1>
             <div className="splash-rule" />
-            <p className="muted">Assignments, deadlines, and revision for School Gmail & LMS portals</p>
+            <p className="muted">Assignments, deadlines, and study focus for School Gmail & LMS portals</p>
           </div>
         </div>
       </>
@@ -496,7 +494,6 @@ export default function App() {
         onNavigateToPassage={(targetUrl) => navigateToPassageWithUrl(targetUrl || "https://classroom.google.com")}
       />
     ),
-    revision: <Revision user={user} workspace={workspace} onPersist={persist} />,
     vault: (
       <Vault
         user={user}
@@ -616,7 +613,6 @@ export default function App() {
             ["passage", "Browser", Compass],
             ["focus", "Focus Timer", Timer],
             ["calendar", "Calendar", CalendarDays],
-            ["revision", "Revision", BookOpen],
             ["vault", "Saved Logins", KeyRound],
             ["settings", "Settings", SettingsIcon]
           ].map(([id, label, Icon]) => (
@@ -680,10 +676,10 @@ const TUTORIAL_STEPS = [
     hint: "Click Study Browser to sign in to Toddle, Classroom, or Gmail and auto-import tasks."
   },
   {
-    id: "papers",
-    nav: "Paper Forge",
-    title: "Build custom revision papers",
-    hint: "Click Paper Forge to generate practice papers and mark schemes from your syllabus."
+    id: "calendar",
+    nav: "Calendar",
+    title: "Plan deadlines and study blocks",
+    hint: "Click Calendar to view your schedule, block study time, and import .ics or CSV feeds."
   },
   {
     id: "vault",
@@ -875,7 +871,7 @@ function Auth({ onEnter, onReplayTutorial }: { onEnter: (user: User) => void; on
           </h1>
           <p className="muted" style={{ lineHeight: 1.6, marginTop: 12 }}>
             One place for student life. Connect your school Google Workspace, track Toddle and Classroom deadlines with difficulty ratings,
-            study in a focused browser, and build custom revision papers.
+            and study in a focused browser.
           </p>
           <div className="grid two" style={{ marginTop: 24, gap: 14 }}>
             <div className="auth-feature">
@@ -3313,325 +3309,6 @@ function CalendarView({
           </div>
         </div>
       )}
-    </>
-  );
-}
-
-function Revision({
-  user,
-  workspace,
-  onPersist
-}: {
-  user: User;
-  workspace: Workspace;
-  onPersist: (w: Workspace) => void;
-}) {
-  const [patterns, setPatterns] = useState<Pattern[]>([]);
-  const [patternId, setPatternId] = useState("");
-  const [paperHtml, setPaperHtml] = useState("");
-  const [error, setError] = useState("");
-  const [selectedPaperId, setSelectedPaperId] = useState<string>("");
-  const iframeRef = useRef<HTMLIFrameElement>(null);
-  const curriculum = workspace.curriculum;
-
-  useEffect(() => {
-    api()
-      .invoke("patterns:list")
-      .then((list: Pattern[]) => {
-        setPatterns(list || []);
-        if (list?.[0]) setPatternId(list[0].id);
-      })
-      .catch(() => undefined);
-  }, []);
-
-  async function upload(list: FileList | null) {
-    if (!list?.length) return;
-    setError("");
-    const incoming = await Promise.all(
-      [...list].map(async (file) => ({
-        name: file.name,
-        size: file.size,
-        data: await fileToBase64(file)
-      }))
-    );
-    try {
-      const files = await api().invoke("files:save", incoming);
-      onPersist({ ...workspace, files });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Upload failed.");
-    }
-  }
-
-  function makePaper() {
-    const pattern = patterns.find((p) => p.id === patternId);
-    if (!pattern) return;
-    const html = generatePaper(pattern, workspace.files, curriculum.notes, user.name);
-    setPaperHtml(html);
-    const newPaper = {
-      id: uid("paper"),
-      title: `${pattern.title} (${new Date().toLocaleDateString()})`,
-      createdAt: new Date().toISOString(),
-      html
-    };
-    setSelectedPaperId(newPaper.id);
-    onPersist({
-      ...workspace,
-      papers: [newPaper, ...workspace.papers]
-    });
-  }
-
-  function printPaper() {
-    if (iframeRef.current?.contentWindow) {
-      iframeRef.current.contentWindow.focus();
-      iframeRef.current.contentWindow.print();
-    }
-  }
-
-  function loadSavedPaper(paper: (typeof workspace.papers)[0]) {
-    setSelectedPaperId(paper.id);
-    setPaperHtml(paper.html);
-  }
-
-  function deleteSavedPaper(id: string) {
-    const remaining = workspace.papers.filter((p) => p.id !== id);
-    onPersist({ ...workspace, papers: remaining });
-    if (selectedPaperId === id) {
-      setPaperHtml(remaining[0]?.html || "");
-      setSelectedPaperId(remaining[0]?.id || "");
-    }
-  }
-
-  function reschedule() {
-    onPersist({ ...workspace, tasks: rescheduleFromCurriculum(curriculum, workspace.tasks) });
-  }
-
-  return (
-    <>
-      <div className="topbar">
-        <div>
-          <span className="kicker" style={{ display: "block", marginBottom: 4 }}>
-            Exam & Study Studio
-          </span>
-          <h1>Revision</h1>
-        </div>
-        {paperHtml && (
-          <button className="btn tiny" onClick={printPaper}>
-            <Printer size={14} /> Print / Export PDF
-          </button>
-        )}
-      </div>
-      <div className="grid two">
-        <div className="panel card">
-          <div className="card-head">
-            <div className="card-title-wrap">
-              <div className="card-icon">
-                <Upload size={16} />
-              </div>
-              <h3 style={{ margin: 0 }}>Notes & Syllabus</h3>
-            </div>
-            <span className="pill">{(workspace.files || []).length} / 30 files</span>
-          </div>
-          <div className="drop">
-            <div className="drop-icon">
-              <Upload size={18} />
-            </div>
-            <b style={{ display: "block", fontSize: 13, marginBottom: 4 }}>Drop study materials here or click to browse</b>
-            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-              Supports PDF, Word (.docx), Markdown (.md), and text files
-            </p>
-            <input type="file" multiple accept=".pdf,.docx,.txt,.md" onChange={(e) => upload(e.target.files)} />
-          </div>
-          <p className="error">{error}</p>
-          <div className="file-list" style={{ marginTop: 12 }}>
-            {(workspace.files || []).length === 0 && (
-              <div className="empty-state" style={{ padding: "18px 14px" }}>
-                <p className="muted" style={{ margin: 0, fontSize: 12 }}>
-                  No notes uploaded yet. Add syllabus docs or class notes to tailor generated papers.
-                </p>
-              </div>
-            )}
-            {(workspace.files || []).map((file) => (
-              <div className="file-item" key={file.id}>
-                <div>
-                  <b>{file.name}</b>
-                  <div className="muted" style={{ fontSize: 11 }}>
-                    {Math.round(file.size / 1024)} KB · {file.extracted ? `${file.extracted.length} chars extracted` : "Ready"}
-                  </div>
-                </div>
-                <button
-                  className="btn tiny ghost danger"
-                  onClick={async () => {
-                    const files = await api().invoke("files:remove", file.id);
-                    onPersist({ ...workspace, files });
-                  }}
-                >
-                  <Trash2 size={13} />
-                </button>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="panel card">
-          <div className="card-head">
-            <div className="card-title-wrap">
-              <div className="card-icon">
-                <CalendarDays size={16} />
-              </div>
-              <h3 style={{ margin: 0 }}>Curriculum & Exam Dates</h3>
-            </div>
-            <span className="pill">{curriculum.exams.length} exam{curriculum.exams.length === 1 ? "" : "s"}</span>
-          </div>
-          <label className="field">
-            <span>Entire curriculum outline</span>
-            <textarea
-              value={curriculum.notes}
-              onChange={(e) => onPersist({ ...workspace, curriculum: { ...curriculum, notes: e.target.value } })}
-              placeholder={"Biology\n- Cell structure and genetics\nMath\n- Differential Calculus"}
-            />
-          </label>
-          <ExamEditor
-            exams={curriculum.exams}
-            onChange={(exams) => onPersist({ ...workspace, curriculum: { ...curriculum, exams } })}
-          />
-          <button className="btn" style={{ marginTop: 12, width: "100%" }} onClick={reschedule}>
-            Reschedule revision onto the calendar
-          </button>
-        </div>
-
-        <div className="panel card">
-          <div className="card-head">
-            <div className="card-title-wrap">
-              <div className="card-icon">
-                <FileText size={16} />
-              </div>
-              <h3 style={{ margin: 0 }}>Paper Pattern</h3>
-            </div>
-            <span className="pill">Backend .md</span>
-          </div>
-          <label className="field">
-            <span>Select exam format</span>
-            <select value={patternId} onChange={(e) => setPatternId(e.target.value)}>
-              {patterns.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.title}
-                </option>
-              ))}
-            </select>
-          </label>
-          <pre className="pattern-box">
-            {patterns.find((p) => p.id === patternId)?.markdown || "Select a pattern to preview its structure."}
-          </pre>
-          <button className="btn" style={{ width: "100%" }} onClick={makePaper}>
-            <Sparkles size={15} /> Cut a practice paper
-          </button>
-
-          {workspace.papers.length > 0 && (
-            <div style={{ marginTop: 18, borderTop: "1px solid var(--line)", paddingTop: 14 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, marginBottom: 8 }}>
-                <History size={14} color="var(--accent)" /> <b>Saved Practice Papers ({workspace.papers.length})</b>
-              </div>
-              <div style={{ maxHeight: 150, overflow: "auto" }}>
-                {workspace.papers.map((p) => (
-                  <div key={p.id} className="history-item">
-                    <span
-                      style={{ cursor: "pointer", color: selectedPaperId === p.id ? "var(--accent)" : "inherit", fontSize: 13 }}
-                      onClick={() => loadSavedPaper(p)}
-                    >
-                      {p.title}
-                    </span>
-                    <button className="linkish danger" title="Delete paper" onClick={() => deleteSavedPaper(p.id)}>
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-        </div>
-
-        <div className="panel card">
-          <div className="card-head">
-            <div className="card-title-wrap">
-              <div className="card-icon">
-                <BookOpen size={16} />
-              </div>
-              <h3 style={{ margin: 0 }}>Generated Practice Paper</h3>
-            </div>
-            {paperHtml && (
-              <button className="btn tiny ghost" onClick={printPaper}>
-                <Printer size={13} /> Print / PDF
-              </button>
-            )}
-          </div>
-          {paperHtml ? (
-            <iframe
-              ref={iframeRef}
-              title="paper"
-              srcDoc={paperHtml}
-              className="paper-frame"
-            />
-          ) : (
-            <div className="empty-state" style={{ padding: "48px 20px" }}>
-              <div className="empty-state-icon">
-                <BookOpen size={20} />
-              </div>
-              <b style={{ display: "block", fontSize: 14, marginBottom: 6 }}>No paper generated yet</b>
-              <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-                Choose a paper pattern and click <b>Cut a practice paper</b> to generate a formatted exam from your syllabus and notes.
-              </p>
-            </div>
-          )}
-        </div>
-      </div>
-    </>
-  );
-}
-
-function ExamEditor({
-  exams,
-  onChange
-}: {
-  exams: Workspace["curriculum"]["exams"];
-  onChange: (exams: Workspace["curriculum"]["exams"]) => void;
-}) {
-  const [subject, setSubject] = useState("");
-  const [title, setTitle] = useState("");
-  const [date, setDate] = useState("");
-  return (
-    <>
-      <div className="exam-editor-grid">
-        <input className="box-input" placeholder="Subject" value={subject} onChange={(e) => setSubject(e.target.value)} />
-        <input className="box-input" placeholder="Exam title" value={title} onChange={(e) => setTitle(e.target.value)} />
-        <input className="box-input" type="datetime-local" value={date} onChange={(e) => setDate(e.target.value)} />
-        <button
-          className="btn tiny"
-          onClick={() => {
-            if (!subject || !date) return;
-            const parsed = new Date(date);
-            if (Number.isNaN(parsed.getTime())) return;
-            onChange([...exams, { id: uid("exam"), subject, title: title || subject, date: parsed.toISOString() }]);
-            setSubject("");
-            setTitle("");
-            setDate("");
-          }}
-        >
-          <Plus size={13} /> Add
-        </button>
-      </div>
-      {exams.map((exam) => (
-        <div className="task-row" key={exam.id}>
-          <div>
-            <b>{exam.subject}</b>
-            <div className="muted" style={{ fontSize: 12 }}>
-              {exam.title} · {formatDay(exam.date)}
-            </div>
-          </div>
-          <button className="btn tiny ghost danger" onClick={() => onChange(exams.filter((e) => e.id !== exam.id))}>
-            <Trash2 size={13} />
-          </button>
-        </div>
-      ))}
     </>
   );
 }

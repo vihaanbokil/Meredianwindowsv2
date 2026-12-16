@@ -24,7 +24,7 @@ const CHROME_USER_AGENT =
 
 app.userAgentFallback = CHROME_USER_AGENT;
 if (process.platform === "win32") {
-  app.setAppUserModelId("com.meredian.desktop");
+  app.setAppUserModelId(app.isPackaged ? "com.meredian.desktop" : process.execPath);
 }
 
 app.on("web-contents-created", (_event, contents) => {
@@ -271,9 +271,21 @@ function createFocusWidgetWindow() {
 }
 
 function notify(title, body) {
-  if (!Notification.isSupported()) return;
-  const toast = new Notification({ title, body, silent: false });
-  toast.show();
+  const settings = readJson("settings.json", { reminderSound: true });
+  const silent = settings.reminderSound === false;
+  if (Notification.isSupported()) {
+    const iconPath = path.join(__dirname, "icon.png");
+    const toast = new Notification({
+      title,
+      body,
+      silent,
+      ...(fs.existsSync(iconPath) ? { icon: iconPath } : {})
+    });
+    toast.on("click", showHelm);
+    toast.show();
+  } else if (process.platform === "win32" && tray) {
+    tray.displayBalloon({ iconType: "info", title, content: body });
+  }
   sendToWindow("notice", { title, body, at: Date.now() });
 }
 
@@ -416,6 +428,7 @@ if (!gotLock) {
     createTray();
     registerHelmHotkey();
     reminderTimer = setInterval(tickReminders, 30_000);
+    setTimeout(tickReminders, 4000);
     focusTimer = setInterval(tickFocus, 1000);
     autoCrawlTimer = setInterval(tickAutoCrawl, 60_000);
     app.on("activate", () => {

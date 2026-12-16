@@ -398,32 +398,32 @@ if (!gotLock) {
   app.on("second-instance", () => {
     showHelm();
   });
+
+  app.whenReady().then(() => {
+    const googleSession = electronSession.fromPartition("persist:meredian-school-google");
+    googleSession.setUserAgent(CHROME_USER_AGENT);
+    googleSession.webRequest.onBeforeSendHeaders((details, callback) => {
+      details.requestHeaders["User-Agent"] = CHROME_USER_AGENT;
+      delete details.requestHeaders["sec-ch-ua"];
+      delete details.requestHeaders["sec-ch-ua-mobile"];
+      delete details.requestHeaders["sec-ch-ua-platform"];
+      callback({ cancel: false, requestHeaders: details.requestHeaders });
+    });
+
+    const settings = readJson("settings.json", { theme: "abyss-current", openAtLogin: true });
+    applyAutoLaunch(settings.openAtLogin !== false);
+    createWindow();
+    createTray();
+    registerHelmHotkey();
+    reminderTimer = setInterval(tickReminders, 30_000);
+    focusTimer = setInterval(tickFocus, 1000);
+    autoCrawlTimer = setInterval(tickAutoCrawl, 60_000);
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      else showHelm();
+    });
+  });
 }
-
-app.whenReady().then(() => {
-  const googleSession = electronSession.fromPartition("persist:meredian-school-google");
-  googleSession.setUserAgent(CHROME_USER_AGENT);
-  googleSession.webRequest.onBeforeSendHeaders((details, callback) => {
-    details.requestHeaders["User-Agent"] = CHROME_USER_AGENT;
-    delete details.requestHeaders["sec-ch-ua"];
-    delete details.requestHeaders["sec-ch-ua-mobile"];
-    delete details.requestHeaders["sec-ch-ua-platform"];
-    callback({ cancel: false, requestHeaders: details.requestHeaders });
-  });
-
-  const settings = readJson("settings.json", { theme: "abyss-current", openAtLogin: true });
-  applyAutoLaunch(settings.openAtLogin !== false);
-  createWindow();
-  createTray();
-  registerHelmHotkey();
-  reminderTimer = setInterval(tickReminders, 30_000);
-  focusTimer = setInterval(tickFocus, 1000);
-  autoCrawlTimer = setInterval(tickAutoCrawl, 60_000);
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
-    else showHelm();
-  });
-});
 
 app.on("window-all-closed", () => {
   /* stay in the tray so Win+Alt+M still opens the helm */

@@ -19,7 +19,13 @@ export function formatDay(value?: string | Date | null) {
   if (!value) return "No Due Date";
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return "No Due Date";
-  return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  const nowYear = new Date().getFullYear();
+  return d.toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    ...(d.getFullYear() !== nowYear ? { year: "numeric" } : {})
+  });
 }
 
 export function formatTime(value?: string | Date | null) {

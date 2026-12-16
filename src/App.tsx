@@ -321,11 +321,13 @@ export default function App() {
           : host.includes("managebac")
           ? "ManageBac"
           : host || "Academic Page";
-        const ranked = rankAndEnrichWebTasks(rawTasks, defaultSubject);
         const existingTitles = new Set(currentWs.tasks.map((t) => t.title.toLowerCase().trim()));
-        const newTasks = ranked.filter((t) => !existingTitles.has(t.title.toLowerCase().trim()));
+        const freshRawTasks = rawTasks.filter(
+          (t: { title?: string }) => t.title && !existingTitles.has(t.title.toLowerCase().trim())
+        );
 
-        if (newTasks.length > 0) {
+        if (freshRawTasks.length > 0) {
+          const newTasks = rankAndEnrichWebTasks(freshRawTasks, defaultSubject);
           const nextWs = {
             ...currentWs,
             tasks: [...currentWs.tasks, ...newTasks]
@@ -335,7 +337,7 @@ export default function App() {
           statusMsg = msg;
           api().invoke("notify:show", { title: "Meredian · Auto-Crawl", body: msg }).catch(() => undefined);
         } else {
-          statusMsg = `Checked ${host} — all ${ranked.length} assignment${ranked.length === 1 ? "" : "s"} already synced.`;
+          statusMsg = `Checked ${host} — all ${rawTasks.length} assignment${rawTasks.length === 1 ? "" : "s"} already synced.`;
         }
       }
 
@@ -1591,7 +1593,23 @@ function Passage({
         ? "Canvas LMS"
         : currentDomain || "Academic Page";
 
-      const ranked = rankAndEnrichWebTasks(rawTasks, defaultSubject);
+      const existingTitles = new Set(workspace.tasks.map((t) => t.title.toLowerCase().trim()));
+      const freshRawTasks = rawTasks.filter(
+        (t: { title?: string }) => t.title && !existingTitles.has(t.title.toLowerCase().trim())
+      );
+
+      if (!freshRawTasks.length) {
+        setCrawlModal({
+          open: true,
+          tasks: [],
+          selectedIds: new Set(),
+          domain: currentDomain,
+          message: `All ${rawTasks.length} detected assignment${rawTasks.length === 1 ? "" : "s"} on ${currentDomain || "this page"} are already in your workspace.`
+        });
+        return;
+      }
+
+      const ranked = rankAndEnrichWebTasks(freshRawTasks, defaultSubject);
       const datedCount = ranked.filter((t) => !t.noDueDate && isValidDate(t.due)).length;
       const undatedCount = ranked.length - datedCount;
 
@@ -1600,7 +1618,7 @@ function Passage({
         tasks: ranked,
         selectedIds: new Set(ranked.map((t) => t.id)),
         domain: currentDomain,
-        message: `Extracted ${ranked.length} assignment${ranked.length === 1 ? "" : "s"} from ${currentDomain || "page"}! (${datedCount} with deadlines, ${undatedCount} with no due date). Evaluated with academic grading & difficulty standards.`
+        message: `Extracted ${ranked.length} new assignment${ranked.length === 1 ? "" : "s"} from ${currentDomain || "page"}! (${datedCount} with deadlines, ${undatedCount} with no due date).`
       });
     } catch (err) {
       setCrawlModal({
@@ -1615,21 +1633,42 @@ function Passage({
     }
   }
 
-  function commitSelectedTasks() {
+  async function commitSelectedTasks() {
     const selected = crawlModal.tasks.filter((t) => crawlModal.selectedIds.has(t.id));
     if (!selected.length) {
       setCrawlModal({ ...crawlModal, open: false });
       return;
     }
-    const existingTitles = new Set(workspace.tasks.map((t) => t.title.toLowerCase().trim()));
-    const newTasks = selected.filter((t) => !existingTitles.has(t.title.toLowerCase().trim()));
+    const byKey = new Map<string, number>();
+    const merged = [...workspace.tasks];
+    merged.forEach((t, idx) => byKey.set(`${t.title.toLowerCase().trim()}::${(t.subject || "").toLowerCase().trim()}`, idx));
 
-    onPersist({
+    for (const task of selected) {
+      const key = `${task.title.toLowerCase().trim()}::${(task.subject || "").toLowerCase().trim()}`;
+      const existingIdx = byKey.get(key);
+      if (existingIdx !== undefined) {
+        const existing = merged[existingIdx];
+        merged[existingIdx] = {
+          ...existing,
+          due: task.due || existing.due,
+          noDueDate: task.due ? false : existing.noDueDate,
+          notes: task.notes || existing.notes,
+          difficulty: task.difficulty || existing.difficulty,
+          lengthMinutes: task.lengthMinutes || existing.lengthMinutes
+        };
+      } else {
+        byKey.set(key, merged.length);
+        merged.push(task);
+      }
+    }
+
+    await onPersist({
       ...workspace,
-      tasks: [...workspace.tasks, ...newTasks]
+      tasks: merged
     });
 
     setCrawlModal({ ...crawlModal, open: false });
+    onGoToCalendar();
   }
 
   return (

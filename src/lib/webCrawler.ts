@@ -261,10 +261,25 @@ export function rankAndEnrichWebTasks(
   const ranked = rawList
     .filter((t) => {
       if (!t.title || t.title.trim().length < 2) return false;
-      const l = t.title.toLowerCase();
+      const l = t.title.toLowerCase().trim();
       if (l.includes("you have no upcoming tasks")) return false;
       if (/no due date\s*\(\d+\)/i.test(l)) return false;
       if (l.includes("see what’s next") || l.includes("see what's next")) return false;
+      // Reject standalone dates/times/weekdays used as titles
+      if (
+        /^(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\s*)?(?:\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{1,2}|\d{1,4}[\/\-]\d{1,2}(?:[\/\-]\d{2,4})?)(?:[,\s]+20\d{2})?(?:[,\s]+\d{1,2}(?::\d{2})?\s*(?:am|pm))?$/i.test(l) ||
+        /^(?:today|tomorrow|yesterday|no due date|no deadline|\d{1,2}:\d{2}\s*(?:am|pm)?)$/i.test(l)
+      ) {
+        return false;
+      }
+      // Reject calendar events, holidays, and non-assignment announcements unless task-specific
+      const hasTaskKeyword = /\b(assignment|task|homework|worksheet|essay|quiz|test|exam|project|lab|submission|rubric|draft|due)\b/i.test(
+        `${t.title} ${t.notes || ""}`
+      );
+      const looksLikeEvent = /\b(holiday|winter break|summer break|spring break|half[- ]term|school closed|no school|assembly|parent[- ]teacher|ptm|field trip|sports day|cultural day|celebration|birthday|staff meeting|inset day|orientation|calendar event|school event|timetable|bell schedule)\b/i.test(
+        `${t.title} ${t.notes || ""}`
+      );
+      if (looksLikeEvent && !hasTaskKeyword) return false;
       return true;
     })
     .map((item) => {
@@ -297,6 +312,13 @@ export function rankAndEnrichWebTasks(
       if (!isExplicitNoDue && item.due) {
         const parsed = new Date(item.due);
         if (!isNaN(parsed.getTime())) {
+          // If input due string had no explicit 4-digit year and parsed >60 days in the past, roll forward to next year
+          if (!/\b20\d{2}\b/.test(item.due)) {
+            const sixtyDaysMs = 60 * 24 * 60 * 60 * 1000;
+            if (now - parsed.getTime() > sixtyDaysMs) {
+              parsed.setFullYear(parsed.getFullYear() + 1);
+            }
+          }
           dueDate = parsed;
           hasValidDueDate = true;
         }
@@ -384,6 +406,16 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
     let cleanTitle = clean(title).replace(/^[-*•\\d.)\\s]+/, '');
     if (cleanTitle.length < 3 || cleanTitle.length > 200) return;
     if (/^(you have no upcoming tasks|no due date \\(\\d+\\)|see what['’]s next|quick task\\b)/i.test(cleanTitle)) return;
+    // Reject bare date/time strings as task titles
+    if (
+      /^(?:(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*,?\\s*)?(?:\\d{1,2}\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\s+\\d{1,2}|\\d{1,4}[\\/\\-]\\d{1,2}(?:[\\/\\-]\\d{2,4})?)(?:[,\\s]+20\\d{2})?(?:[,\\s]+\\d{1,2}(?::\\d{2})?\\s*(?:am|pm))?$/i.test(cleanTitle) ||
+      /^(?:today|tomorrow|yesterday|no due date|no deadline|\\d{1,2}:\\d{2}\\s*(?:am|pm)?)$/i.test(cleanTitle)
+    ) return;
+    // Reject calendar events/holidays/meetings when there is no assignment/task keyword
+    const combinedText = cleanTitle + " " + clean(notes || "");
+    const hasTaskKeyword = /\\b(assignment|task|homework|worksheet|essay|quiz|test|exam|project|lab|submission|rubric|draft|due)\\b/i.test(combinedText);
+    const looksLikeEvent = /\\b(holiday|winter break|summer break|spring break|half[- ]term|school closed|no school|assembly|parent[- ]teacher|ptm|field trip|sports day|cultural day|celebration|birthday|staff meeting|inset day|orientation|calendar event|school event|timetable|bell schedule)\\b/i.test(combinedText);
+    if (looksLikeEvent && !hasTaskKeyword) return;
     cleanTitle = cleanTitle.replace(/^([a-zA-Z]{2,8})([a-zA-Z]{2,8})\\b/, function(m, p1, p2) {
       return p1.toLowerCase() === p2.toLowerCase() ? p2 : m;
     });
@@ -484,7 +516,8 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
 
     try {
       candidate = candidate.replace(/,/g, " ").replace(/\\s+/g, " ").trim();
-      if (!candidate.match(/20\\d{2}/) && candidate.match(/[A-Za-z]+\\s+\\d{1,2}|\\d{1,2}\\s+[A-Za-z]+/)) {
+      const hasExplicitYear = /\\b20\\d{2}\\b/.test(candidate);
+      if (!hasExplicitYear && candidate.match(/[A-Za-z]+\\s+\\d{1,2}|\\d{1,2}\\s+[A-Za-z]+/)) {
         const timeIdx = candidate.search(/\\b\\d{1,2}(?::\\d{2})?\\s*(?:am|pm)\\b/i);
         if (timeIdx > 0) {
           candidate = candidate.slice(0, timeIdx).trim() + " " + currentYear + " " + candidate.slice(timeIdx).trim();
@@ -494,6 +527,13 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
       }
       const parsed = new Date(candidate);
       if (!isNaN(parsed.getTime())) {
+        // If no explicit year was in the date string and parsed is >60 days in the past (e.g. Dec -> Jan), roll to next year
+        if (!hasExplicitYear) {
+          const sixtyDaysMs = 60 * 24 * 60 * 60 * 1000;
+          if (now.getTime() - parsed.getTime() > sixtyDaysMs) {
+            parsed.setFullYear(parsed.getFullYear() + 1);
+          }
+        }
         return { due: parsed.toISOString(), noDueDate: false };
       }
     } catch (e) {}
@@ -546,6 +586,11 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
               if (Array.isArray(obj)) {
                 for (const item of obj) {
                   if (item && typeof item === 'object') {
+                    const rawType = String(item.type || item.kind || item.itemType || item.eventType || item.category || "").toLowerCase();
+                    if (/\\b(event|calendar|holiday|announcement|meeting|schedule|timetable|reminder)\\b/.test(rawType)) {
+                      findToddleTasks(item, depth + 1);
+                      continue;
+                    }
                     const title = item.title || item.name || item.taskName || item.assignmentName;
                     const subject = item.subject || item.className || item.courseName || item.subjectName;
                     const due = item.due || item.dueDate || item.deadline || item.submissionDate;
@@ -578,7 +623,7 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
       // Helper to parse a single Toddle task row's text
       function parseToddleRowText(rawText) {
         const lines = (rawText || "").split('\\n').map(l => clean(l)).filter(Boolean);
-        if (lines.length < 2) return null;
+        if (lines.length === 0) return null;
 
         const isChrome = (l) =>
           /^(QT|AT|SA|FA|AS|HW|Quick task|Assignment|Assessment|Task|Homework|View all|See what['’]s next|Assignments and deadlines|Submitted|Turned in|Graded|Overdue|Upcoming|Not submitted)$/i.test(l) ||
@@ -630,14 +675,14 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
       }
 
       // 2a. Date-anchored & Badge-anchored DOM row discovery (works with obfuscated React/styled-components classes)
-      const dateOrBadgeRegex = /\\b(?:\\d{1,2}\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\s+\\d{1,2}|today|tomorrow|yesterday)\\b|^(?:QT|AT|SA|FA|Quick task)$/i;
+      const dateOrBadgeRegex = /\\b(?:\\d{1,2}\\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\\s+\\d{1,2}|today|tomorrow|yesterday|no due date)\\b|^(?:QT|AT|SA|FA|AS|HW|Quick task|Assignment|Assessment|Homework|Task|Quiz|Project)$/i;
       const seenRows = new Set();
       const allLeaves = document.querySelectorAll('div, span, p, time, td');
 
       allLeaves.forEach(el => {
-        if (el.children.length > 2) return;
+        if (el.children.length > 4) return;
         const txt = clean(el.textContent || "");
-        if (!txt || txt.length > 42) return;
+        if (!txt || txt.length > 48) return;
         if (/^(Upcoming|Overdue|No due date|Not submitted)\\s*\\(\\d+\\)$/i.test(txt)) return;
         if (!dateOrBadgeRegex.test(txt)) return;
 
@@ -646,11 +691,11 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
         let bestRow = null;
         for (let up = 0; up < 4 && row; up++) {
           const rowText = (row.innerText || "").trim();
-          if (rowText.length >= 15 && rowText.length <= 320) {
+          if (rowText.length >= 8 && rowText.length <= 500) {
             if (!/Assignments and deadlines/i.test(rowText) && !/Upcoming\\s*\\(\\d+\\)/i.test(rowText)) {
               bestRow = row;
             }
-          } else if (rowText.length > 320) {
+          } else if (rowText.length > 500) {
             break;
           }
           row = row.parentElement;
@@ -658,7 +703,13 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
 
         if (bestRow && !seenRows.has(bestRow)) {
           seenRows.add(bestRow);
-          const parsedRow = parseToddleRowText(bestRow.innerText || "");
+          const rowText = bestRow.innerText || "";
+          const inEventContainer = Boolean(
+            bestRow.closest('[class*="calendar-event" i], [class*="event-card" i], [class*="event-item" i], [data-testid*="calendar-event" i], [data-testid*="event" i]')
+          );
+          const hasTaskIndicator = /\\b(QT|AT|SA|FA|AS|HW|Quick task|Assignment|Assessment|Task|Homework|Quiz|Submission|Due)\\b/i.test(rowText);
+          if (inEventContainer && !hasTaskIndicator) return;
+          const parsedRow = parseToddleRowText(rowText);
           if (parsedRow && parsedRow.title && parsedRow.title.length > 3) {
             add(
               parsedRow.title,
@@ -675,7 +726,7 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
 
       // 2b. Classic DOM cards in Toddle (if any matched)
       const cards = document.querySelectorAll(
-        '[data-testid*="task"], [data-testid*="assignment"], [class*="TaskCard"], [class*="taskCard"], [class*="task-card"], [class*="AssignmentCard"], [class*="assignmentCard"], .assignment-item, li[class*="task"], [class*="agenda"]'
+        '[data-testid*="task"], [data-testid*="assignment"], [class*="TaskCard"], [class*="taskCard"], [class*="task-card"], [class*="AssignmentCard"], [class*="assignmentCard"], .assignment-item, li[class*="task"]'
       );
       cards.forEach(card => {
         const text = card.innerText || "";
@@ -706,7 +757,7 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
   // 3. Canvas LMS Extractor
   if (hostname.includes("instructure.com") || hostname.includes("canvas")) {
     try {
-      const items = document.querySelectorAll('.assignment, .ig-row, .todo-list-item, [class*="PlannerApp"] li, .event-list li');
+      const items = document.querySelectorAll('.assignment, .ig-row, .todo-list-item, [class*="PlannerApp"] li');
       items.forEach(el => {
         const text = el.innerText || "";
         const titleEl = el.querySelector('.ig-title, .title, a[href*="assignments"]');
@@ -750,7 +801,7 @@ export const UNIVERSAL_CRAWLER_SCRIPT = `
 
         const dateParsed = parseDateFromText(text);
         const hasKeyword = /due|deadline|assignment|homework|assessment|project|exam|quiz|submission|reading|worksheet/i.test(text);
-        if (!hasKeyword && dateParsed.noDueDate) return;
+        if (!hasKeyword) return;
 
         const lines = text.split('\\n').map(l => clean(l)).filter(l => l.length > 2 && !/^(QT|AT|SA|FA|Quick task)$/i.test(l));
         if (lines.length === 0) return;

@@ -214,6 +214,7 @@ export default function App() {
   const isFocusWidget = new URLSearchParams(window.location.search).get("focusWidget") === "1";
   const [boot, setBoot] = useState(!isFocusWidget);
   const [user, setUser] = useState<User | null>(null);
+  const [showTutorial, setShowTutorial] = useState(false);
   const [theme, setTheme] = useState<ThemeId>("abyss-current");
   const [openAtLogin, setOpenAtLogin] = useState(true);
   const [workspace, setWorkspace] = useState<Workspace>(emptyWorkspace());
@@ -267,9 +268,14 @@ export default function App() {
           if (JSON.stringify(rawWs.tasks) !== JSON.stringify(cleanWs.tasks)) {
             api().invoke("workspace:set", cleanWs).catch(() => {});
           }
+        } else {
+          const seen = Boolean(settings?.tutorialSeen) || localStorage.getItem("meridian_tutorial_seen") === "1";
+          if (!seen) setShowTutorial(true);
         }
       } catch {
-        /* renderer preview */
+        if (localStorage.getItem("meridian_tutorial_seen") !== "1") {
+          setShowTutorial(true);
+        }
       }
     })();
     return () => clearTimeout(t);
@@ -423,27 +429,42 @@ export default function App() {
     );
   }
 
+  function finishTutorial() {
+    setShowTutorial(false);
+    try {
+      localStorage.setItem("meridian_tutorial_seen", "1");
+    } catch {
+      /* ignore */
+    }
+    api().invoke("settings:set", { tutorialSeen: true }).catch(() => undefined);
+  }
+
   if (!user) {
     return (
       <>
         <div className="app-bg" />
         <AmbientBackdrop />
         <div className="grain" />
-        <Auth
-          onEnter={async (next) => {
-            setUser(next);
-            try {
-              const rawWs = (await api().invoke("workspace:get")) || emptyWorkspace();
-              const cleanWs = sanitizeWorkspace(rawWs);
-              setWorkspace(cleanWs);
-              if (JSON.stringify(rawWs.tasks) !== JSON.stringify(cleanWs.tasks)) {
-                api().invoke("workspace:set", cleanWs).catch(() => {});
+        {showTutorial ? (
+          <TutorialIntro onDone={finishTutorial} />
+        ) : (
+          <Auth
+            onReplayTutorial={() => setShowTutorial(true)}
+            onEnter={async (next) => {
+              setUser(next);
+              try {
+                const rawWs = (await api().invoke("workspace:get")) || emptyWorkspace();
+                const cleanWs = sanitizeWorkspace(rawWs);
+                setWorkspace(cleanWs);
+                if (JSON.stringify(rawWs.tasks) !== JSON.stringify(cleanWs.tasks)) {
+                  api().invoke("workspace:set", cleanWs).catch(() => {});
+                }
+              } catch {
+                setWorkspace(emptyWorkspace());
               }
-            } catch {
-              setWorkspace(emptyWorkspace());
-            }
-          }}
-        />
+            }}
+          />
+        )}
       </>
     );
   }
@@ -645,7 +666,158 @@ export default function App() {
   );
 }
 
-function Auth({ onEnter }: { onEnter: (user: User) => void }) {
+const TUTORIAL_STEPS = [
+  {
+    id: "helm",
+    nav: "Helm",
+    title: "Track deadlines in one place",
+    hint: "Click Helm in the sidebar to see upcoming Toddle & Gmail assignments with difficulty ratings."
+  },
+  {
+    id: "browser",
+    nav: "Study Browser",
+    title: "Sync your school portals",
+    hint: "Click Study Browser to sign in to Toddle, Classroom, or Gmail and auto-import tasks."
+  },
+  {
+    id: "papers",
+    nav: "Paper Forge",
+    title: "Build custom revision papers",
+    hint: "Click Paper Forge to generate practice papers and mark schemes from your syllabus."
+  },
+  {
+    id: "vault",
+    nav: "Saved Logins",
+    title: "Keep credentials encrypted locally",
+    hint: "Click Saved Logins to store school portal passwords with AES-256-GCM encryption on this PC."
+  }
+];
+
+function TutorialIntro({ onDone }: { onDone: () => void }) {
+  const [step, setStep] = useState(0);
+  const [playing, setPlaying] = useState(true);
+  const [hasVideo, setHasVideo] = useState(true);
+
+  useEffect(() => {
+    if (hasVideo || !playing) return;
+    const id = setInterval(() => {
+      setStep((prev) => (prev + 1) % TUTORIAL_STEPS.length);
+    }, 4500);
+    return () => clearInterval(id);
+  }, [hasVideo, playing]);
+
+  const current = TUTORIAL_STEPS[step];
+
+  return (
+    <div className="auth">
+      <div className="panel tutorial-card">
+        <div className="tutorial-head">
+          <div>
+            <p className="kicker">Welcome to Meredian</p>
+            <h2 style={{ margin: "4px 0 0" }}>Quick Tour Before You Sign In</h2>
+          </div>
+          <button type="button" className="btn ghost" onClick={onDone}>
+            Skip
+          </button>
+        </div>
+
+        {hasVideo ? (
+          <div className="tutorial-video-wrap">
+            <video
+              className="tutorial-video"
+              src="./tutorial.mp4"
+              autoPlay
+              controls
+              playsInline
+              onEnded={onDone}
+              onError={() => setHasVideo(false)}
+            />
+          </div>
+        ) : (
+          <div className="tutorial-stage">
+            <div className="tutorial-mock-nav">
+              {TUTORIAL_STEPS.map((item, idx) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`tutorial-mock-item ${idx === step ? "active" : ""}`}
+                  onClick={() => {
+                    setStep(idx);
+                    setPlaying(false);
+                  }}
+                >
+                  <span className="tutorial-dot-indicator" />
+                  <span>{item.nav}</span>
+                </button>
+              ))}
+            </div>
+            <div className="tutorial-preview">
+              <span className="status-pill">
+                <Sparkles size={12} /> Click &ldquo;{current.nav}&rdquo;
+              </span>
+              <h3 style={{ margin: "12px 0 6px" }}>{current.title}</h3>
+              <p className="muted" style={{ margin: 0, lineHeight: 1.55 }}>
+                {current.hint}
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div className="tutorial-foot">
+          {!hasVideo ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => setPlaying((p) => !p)}
+                title={playing ? "Pause tour" : "Play tour"}
+              >
+                {playing ? <Pause size={14} /> : <Play size={14} />}
+              </button>
+              <div className="tutorial-dots">
+                {TUTORIAL_STEPS.map((item, idx) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-label={`Step ${idx + 1}`}
+                    className={`tutorial-dot ${idx === step ? "active" : ""}`}
+                    onClick={() => {
+                      setStep(idx);
+                      setPlaying(false);
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+          ) : (
+            <span className="muted" style={{ fontSize: 12 }}>
+              Watch the intro or skip straight to sign in.
+            </span>
+          )}
+          <div style={{ display: "flex", gap: 10 }}>
+            {!hasVideo && step < TUTORIAL_STEPS.length - 1 && (
+              <button
+                type="button"
+                className="btn ghost"
+                onClick={() => {
+                  setStep((s) => s + 1);
+                  setPlaying(false);
+                }}
+              >
+                Next <ArrowRight size={14} />
+              </button>
+            )}
+            <button type="button" className="btn" onClick={onDone}>
+              Continue to Sign In <ArrowRight size={14} />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Auth({ onEnter, onReplayTutorial }: { onEnter: (user: User) => void; onReplayTutorial: () => void }) {
   const [mode, setMode] = useState<"login" | "signup">("login");
   const [form, setForm] = useState({ name: "", schoolGmail: "", school: "", password: "", confirm: "" });
   const [showPw, setShowPw] = useState(false);
@@ -798,6 +970,11 @@ function Auth({ onEnter }: { onEnter: (user: User) => void }) {
           <p style={{ textAlign: "center", marginTop: 14 }}>
             <button className="linkish" onClick={() => setMode(mode === "signup" ? "login" : "signup")}>
               {mode === "signup" ? "Already registered? Sign in" : "Need an account? Register with School Gmail"}
+            </button>
+          </p>
+          <p style={{ textAlign: "center", marginTop: 8 }}>
+            <button type="button" className="linkish" style={{ fontSize: 12, color: "var(--muted)" }} onClick={onReplayTutorial}>
+              Watch quick tutorial
             </button>
           </p>
         </div>

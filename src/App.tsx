@@ -3780,6 +3780,21 @@ function Settings({
               Open anytime with <b>Ctrl + Alt + M</b> or <b>Alt + Shift + M</b>. Closing the window minimizes Meredian to the
               system tray so shortcuts and difficulty-based reminders remain active.
             </p>
+            <div className="row" style={{ marginTop: 10 }}>
+              <button
+                className="btn tiny ghost"
+                onClick={() =>
+                  api()
+                    .invoke("notify:show", {
+                      title: "Meredian · Windows Notification Test",
+                      body: "Notifications are active in your Windows Action Center."
+                    })
+                    .catch(() => undefined)
+                }
+              >
+                <Bell size={14} /> Test Windows Notification
+              </button>
+            </div>
           </div>
 
           <div style={{ marginTop: 18, borderTop: "1px solid var(--line)", paddingTop: 14 }}>

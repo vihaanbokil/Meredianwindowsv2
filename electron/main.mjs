@@ -51,7 +51,7 @@ const CHROME_USER_AGENT =
 
 app.userAgentFallback = CHROME_USER_AGENT;
 if (process.platform === "win32") {
-  app.setAppUserModelId(app.isPackaged ? "com.meredian.desktop" : process.execPath);
+  app.setAppUserModelId("com.meredian.desktop");
 }
 
 app.on("web-contents-created", (_event, contents) => {
@@ -102,6 +102,7 @@ let reminderTimer;
 let focusTimer;
 let autoCrawlTimer;
 let autoCrawlInFlight = false;
+const lastBlockedNotifyAt = new Map();
 const DEFAULT_CRAWL_PERMISSIONS = [
   "classroom.google.com",
   "web.toddleapp.com",
@@ -240,6 +241,9 @@ function ensureWindowsLaunchHotkey() {
     const esc = (v) => String(v).replace(/'/g, "''");
 
     const psLines = [
+      "New-Item -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Force | Out-Null;",
+      "Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Name 'DisplayName' -Value 'Meredian';",
+      `if (Test-Path '${esc(iconPath)}') { Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Name 'IconUri' -Value '${esc(iconPath)}' };`,
       "$ws = New-Object -ComObject WScript.Shell;",
       `$targets = @('${esc(startMenuLink)}');`,
       `if (Test-Path '${esc(desktopLink)}') { $targets += '${esc(desktopLink)}' };`,
@@ -306,6 +310,9 @@ function applyAutoLaunch(enabled) {
     const iconPath = path.join(__dirname, "icon.ico");
 
     const psLines = [
+      "New-Item -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Force | Out-Null;",
+      "Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Name 'DisplayName' -Value 'Meredian';",
+      `if (Test-Path '${esc(iconPath)}') { Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Name 'IconUri' -Value '${esc(iconPath)}' };`,
       "$ws = New-Object -ComObject WScript.Shell;",
       `$dir = Split-Path -Parent '${esc(startupLink)}';`,
       "if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null };",
@@ -391,6 +398,12 @@ function notify(title, body) {
       ...(fs.existsSync(iconPath) ? { icon: iconPath } : {})
     });
     toast.on("click", showHelm);
+    toast.on("failed", (_ev, err) => {
+      logEvent("WARN", "Native Windows toast failed, falling back to tray balloon", err);
+      if (process.platform === "win32" && tray) {
+        tray.displayBalloon({ iconType: "info", title, content: body });
+      }
+    });
     toast.show();
   } else if (process.platform === "win32" && tray) {
     tray.displayBalloon({ iconType: "info", title, content: body });
@@ -475,6 +488,15 @@ function tickFocus() {
       const hits = [...new Set(running.filter((name) => list.includes(name)))];
       if (!hits.length) return;
       sendToWindow("focus:blocked", { apps: hits });
+      const nowMs = Date.now();
+      const unthrottled = hits.filter((appName) => nowMs - (lastBlockedNotifyAt.get(appName) || 0) > 15_000);
+      if (unthrottled.length) {
+        for (const appName of unthrottled) lastBlockedNotifyAt.set(appName, nowMs);
+        notify(
+          focusState.enforce ? "Meredian Deep Focus · App Closed" : "Meredian Deep Focus · Distraction Detected",
+          `${unthrottled.join(", ")} ${focusState.enforce ? "was closed during your focus session." : "is running during your focus session."}`
+        );
+      }
       if (focusState.enforce) {
         for (const appName of hits) {
           spawn("taskkill", ["/IM", appName, "/F"], { windowsHide: true });

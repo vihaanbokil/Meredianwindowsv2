@@ -8,14 +8,14 @@
   "type": "module",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on http://127.0.0.1:5173 && electron . --dev\"",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.mjs",
     "build:ui": "vite build",
     "build": "vite build && electron-builder",
     "start": "electron ."
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
-    "mammoth": "^1.9.0",
-    "pdf-parse": "^2.4.5",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
@@ -41,12 +41,6 @@
       "dist/**/*",
       "electron/**/*",
       "package.json"
-    ],
-    "extraResources": [
-      {
-        "from": "backend",
-        "to": "backend"
-      }
     ],
     "win": {
       "target": [

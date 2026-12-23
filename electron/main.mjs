@@ -16,9 +16,36 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { exec, spawn } from "node:child_process";
 import { decryptJson, encryptJson, hashPassword, verifyPassword } from "./crypto.mjs";
+import { UNIVERSAL_CRAWLER_SCRIPT } from "./crawlerScript.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isDev = !app.isPackaged;
+
+function logEvent(level, message, extra) {
+  try {
+    const logsDir = path.join(app.getPath("userData"), "logs");
+    fs.mkdirSync(logsDir, { recursive: true });
+    const logFile = path.join(logsDir, "meredian.log");
+    if (fs.existsSync(logFile) && fs.statSync(logFile).size > 2 * 1024 * 1024) {
+      const rotated = path.join(logsDir, "meredian.1.log");
+      if (fs.existsSync(rotated)) fs.unlinkSync(rotated);
+      fs.renameSync(logFile, rotated);
+    }
+    const line = `[${new Date().toISOString()}] [${level}] ${message}${extra ? ` ${String(extra)}` : ""}\n`;
+    fs.appendFileSync(logFile, line, "utf8");
+  } catch {
+    /* ignore logging errors */
+  }
+}
+
+process.on("uncaughtException", (err) => {
+  logEvent("ERROR", "Uncaught exception", err?.stack || err?.message || err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  logEvent("ERROR", "Unhandled rejection", reason?.stack || reason);
+});
+
 const CHROME_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36";
 
@@ -31,6 +58,15 @@ app.on("web-contents-created", (_event, contents) => {
   contents.setUserAgent(CHROME_USER_AGENT);
 
   contents.setWindowOpenHandler(({ url }) => {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return { action: "deny" };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { action: "deny" };
+    }
     return {
       action: "allow",
       overrideBrowserWindowOptions: {
@@ -40,6 +76,9 @@ app.on("web-contents-created", (_event, contents) => {
         backgroundColor: "#ffffff",
         webPreferences: {
           partition: "persist:meredian-school-google",
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
           userAgent: CHROME_USER_AGENT
         }
       }
@@ -84,12 +123,6 @@ function dataDir() {
   return app.getPath("userData");
 }
 
-function backendDir() {
-  return app.isPackaged
-    ? path.join(process.resourcesPath, "backend")
-    : path.join(__dirname, "..", "backend");
-}
-
 function readJson(file, fallback) {
   const target = path.join(dataDir(), file);
   if (!fs.existsSync(target)) return fallback;
@@ -103,12 +136,6 @@ function readJson(file, fallback) {
 function writeJson(file, value) {
   fs.mkdirSync(dataDir(), { recursive: true });
   fs.writeFileSync(path.join(dataDir(), file), JSON.stringify(value, null, 2), "utf8");
-}
-
-function uploadsDir() {
-  const dir = path.join(dataDir(), "revision-files");
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
 }
 
 function uiIndex() {
@@ -190,31 +217,113 @@ function showHelm() {
 function registerHelmHotkey() {
   const okCtrlAlt = globalShortcut.register("Control+Alt+M", showHelm);
   const okAltShift = globalShortcut.register("Alt+Shift+M", showHelm);
-  if (!okCtrlAlt) console.warn("Could not register Control+Alt+M");
-  if (!okAltShift) console.warn("Could not register Alt+Shift+M");
-  const hotkeyScript = path.join(__dirname, "win-hotkey.ps1");
-  if (hotkeyProcess || !fs.existsSync(hotkeyScript)) return;
-  hotkeyProcess = spawn(
-    "powershell.exe",
-    ["-NoProfile", "-STA", "-ExecutionPolicy", "Bypass", "-File", hotkeyScript],
-    { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }
-  );
-  hotkeyProcess.stdout.setEncoding("utf8");
-  hotkeyProcess.stdout.on("data", (chunk) => {
-    if (String(chunk).includes("HOTKEY")) showHelm();
-  });
-  hotkeyProcess.on("error", () => {
-    hotkeyProcess = null;
-  });
+  if (!okCtrlAlt) logEvent("WARN", "Could not register Control+Alt+M");
+  if (!okAltShift) logEvent("WARN", "Could not register Alt+Shift+M");
+}
+
+function ensureWindowsLaunchHotkey() {
+  if (process.platform !== "win32") return;
+  try {
+    const startMenuLink = path.join(
+      app.getPath("appData"),
+      "Microsoft",
+      "Windows",
+      "Start Menu",
+      "Programs",
+      "Meredian.lnk"
+    );
+    const desktopLink = path.join(app.getPath("desktop"), "Meredian.lnk");
+    const targetPath = process.execPath;
+    const args = app.isPackaged ? "" : `"${path.join(__dirname, "..")}"`;
+    const workDir = app.isPackaged ? path.dirname(process.execPath) : path.join(__dirname, "..");
+    const iconPath = path.join(__dirname, "icon.ico");
+    const esc = (v) => String(v).replace(/'/g, "''");
+
+    const psLines = [
+      "$ws = New-Object -ComObject WScript.Shell;",
+      `$targets = @('${esc(startMenuLink)}');`,
+      `if (Test-Path '${esc(desktopLink)}') { $targets += '${esc(desktopLink)}' };`,
+      "foreach ($lnk in $targets) {",
+      "  $dir = Split-Path -Parent $lnk;",
+      "  if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null };",
+      "  $s = $ws.CreateShortcut($lnk);",
+      `  $s.TargetPath = '${esc(targetPath)}';`,
+      `  $s.Arguments = '${esc(args)}';`,
+      `  $s.WorkingDirectory = '${esc(workDir)}';`,
+      `  if (Test-Path '${esc(iconPath)}') { $s.IconLocation = '${esc(iconPath)}' };`,
+      "  $s.Hotkey = 'Alt+Shift+M';",
+      "  $s.Save();",
+      "}"
+    ];
+
+    spawn("powershell.exe", ["-NoProfile", "-Command", psLines.join(" ")], {
+      windowsHide: true,
+      stdio: "ignore"
+    });
+  } catch (err) {
+    logEvent("WARN", "Failed to register Windows launch shortcut hotkey", err?.message || err);
+  }
 }
 
 function applyAutoLaunch(enabled) {
-  app.setLoginItemSettings({
-    openAtLogin: Boolean(enabled),
-    openAsHidden: false,
-    path: process.execPath,
-    args: app.isPackaged ? [] : [path.join(__dirname, "..")]
-  });
+  const isEnabled = Boolean(enabled);
+  if (process.platform !== "win32") {
+    app.setLoginItemSettings({
+      openAtLogin: isEnabled,
+      openAsHidden: false,
+      path: process.execPath,
+      args: app.isPackaged ? [] : [path.join(__dirname, "..")]
+    });
+    return;
+  }
+
+  // Clear any legacy/unquoted HKCU Run entry from Electron's setLoginItemSettings
+  try {
+    app.setLoginItemSettings({ openAtLogin: false });
+  } catch {
+    /* ignore */
+  }
+
+  try {
+    const startupLink = path.join(
+      app.getPath("appData"),
+      "Microsoft",
+      "Windows",
+      "Start Menu",
+      "Programs",
+      "Startup",
+      "Meredian.lnk"
+    );
+    const esc = (v) => String(v).replace(/'/g, "''");
+    if (!isEnabled) {
+      if (fs.existsSync(startupLink)) fs.unlinkSync(startupLink);
+      return;
+    }
+
+    const targetPath = process.execPath;
+    const args = app.isPackaged ? "" : `"${path.join(__dirname, "..")}"`;
+    const workDir = app.isPackaged ? path.dirname(process.execPath) : path.join(__dirname, "..");
+    const iconPath = path.join(__dirname, "icon.ico");
+
+    const psLines = [
+      "$ws = New-Object -ComObject WScript.Shell;",
+      `$dir = Split-Path -Parent '${esc(startupLink)}';`,
+      "if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null };",
+      `$s = $ws.CreateShortcut('${esc(startupLink)}');`,
+      `  $s.TargetPath = '${esc(targetPath)}';`,
+      `  $s.Arguments = '${esc(args)}';`,
+      `  $s.WorkingDirectory = '${esc(workDir)}';`,
+      `  if (Test-Path '${esc(iconPath)}') { $s.IconLocation = '${esc(iconPath)}' };`,
+      "  $s.Save();"
+    ];
+
+    spawn("powershell.exe", ["-NoProfile", "-Command", psLines.join(" ")], {
+      windowsHide: true,
+      stdio: "ignore"
+    });
+  } catch (err) {
+    logEvent("WARN", "Failed to configure Windows Startup shortcut", err?.message || err);
+  }
 }
 
 function sendToWindow(channel, payload) {
@@ -353,14 +462,17 @@ function tickFocus() {
     broadcastFocus("focus:tick", { ...focusState });
   }
   if (focusState.blockedApps?.length) {
-    const list = focusState.blockedApps.map((n) => n.toLowerCase());
+    const list = focusState.blockedApps
+      .map((n) => String(n || "").trim().toLowerCase())
+      .filter(Boolean)
+      .map((n) => (n.endsWith(".exe") ? n : `${n}.exe`));
     exec("tasklist /fo csv /nh", { windowsHide: true }, (error, stdout) => {
       if (error || !stdout) return;
       const running = stdout
         .split(/\r?\n/)
         .map((line) => line.replace(/^"|"$/g, "").split('","')[0]?.replaceAll('"', "").toLowerCase())
         .filter(Boolean);
-      const hits = [...new Set(running.filter((name) => list.some((blocked) => name.includes(blocked.replace(".exe", "")))))];
+      const hits = [...new Set(running.filter((name) => list.includes(name)))];
       if (!hits.length) return;
       sendToWindow("focus:blocked", { apps: hits });
       if (focusState.enforce) {
@@ -378,10 +490,10 @@ function createTray() {
     ? nativeImage.createFromPath(trayPath)
     : nativeImage.createFromPath(path.join(__dirname, "icon.png"));
   tray = new Tray(image);
-  tray.setToolTip("Meredian · Win+Alt+M");
+  tray.setToolTip("Meredian · Ctrl+Alt+M");
   tray.setContextMenu(
     Menu.buildFromTemplate([
-      { label: "Open Meredian\tWin+Alt+M", click: showHelm },
+      { label: "Open Meredian\tCtrl+Alt+M", click: showHelm },
       {
         label: "Restart Meredian",
         click: () => {
@@ -427,6 +539,7 @@ if (!gotLock) {
     createWindow();
     createTray();
     registerHelmHotkey();
+    ensureWindowsLaunchHotkey();
     reminderTimer = setInterval(tickReminders, 30_000);
     setTimeout(tickReminders, 4000);
     focusTimer = setInterval(tickFocus, 1000);
@@ -555,6 +668,33 @@ ipcMain.handle("auth:update-profile", (_e, payload) => {
   };
 });
 
+ipcMain.handle("auth:change-password", (_e, payload) => {
+  requireSession();
+  const currentPassword = String(payload?.currentPassword || "");
+  const newPassword = String(payload?.newPassword || "");
+  if (!currentPassword || newPassword.length < 6) {
+    throw new Error("Current password and a new password (at least 6 characters) are required.");
+  }
+  const users = readJson("users.json", []);
+  const idx = users.findIndex((u) => u.id === session.id);
+  if (idx === -1) throw new Error("Account not found.");
+  if (!verifyPassword(currentPassword, users[idx].salt, users[idx].hash)) {
+    throw new Error("Current password is incorrect.");
+  }
+  const packed = readJson("vault.enc.json", null);
+  let credentials = [];
+  if (packed?.blob) {
+    credentials = decryptJson(packed.blob, currentPassword).credentials || [];
+  }
+  const { salt, hash } = hashPassword(newPassword);
+  users[idx].salt = salt;
+  users[idx].hash = hash;
+  writeJson("users.json", users);
+  writeJson("vault.enc.json", { blob: encryptJson({ credentials }, newPassword) });
+  session = { ...session, ...users[idx], secret: newPassword };
+  return true;
+});
+
 ipcMain.handle("auth:logout", () => {
   session = null;
   focusState.active = false;
@@ -606,6 +746,23 @@ ipcMain.handle("workspace:reset", () => {
   return fresh;
 });
 
+ipcMain.handle("workspace:import", (_e, incoming) => {
+  requireSession();
+  if (!incoming || typeof incoming !== "object" || !Array.isArray(incoming.tasks)) {
+    throw new Error("Invalid backup file: expected a workspace JSON object with a tasks array.");
+  }
+  const current = readJson("workspace.json", {});
+  const merged = {
+    ...current,
+    ...incoming,
+    tasks: incoming.tasks,
+    curriculum: incoming.curriculum || current.curriculum || { subjects: [], exams: [], notes: "" },
+    lms: incoming.lms || current.lms || { provider: "school-gmail", portalUrl: "https://mail.google.com" }
+  };
+  writeJson("workspace.json", merged);
+  return merged;
+});
+
 ipcMain.handle("vault:list", () => {
   requireSession();
   const packed = readJson("vault.enc.json", null);
@@ -621,65 +778,6 @@ ipcMain.handle("vault:save", (_e, credentials) => {
   requireSession();
   writeJson("vault.enc.json", { blob: encryptJson({ credentials }, session.secret) });
   return true;
-});
-
-ipcMain.handle("files:save", async (_e, incoming) => {
-  requireSession();
-  const workspace = readJson("workspace.json", { files: [] });
-  if ((workspace.files || []).length + incoming.length > 30) {
-    throw new Error("Revision holds 30 files at most.");
-  }
-  const saved = [];
-  for (const file of incoming) {
-    const safe = `${Date.now()}_${file.name.replace(/[^\w.\- ]+/g, "_")}`;
-    const dest = path.join(uploadsDir(), safe);
-    fs.writeFileSync(dest, Buffer.from(file.data, "base64"));
-    let extracted = "";
-    const lowerName = file.name.toLowerCase();
-    if (lowerName.endsWith(".txt") || lowerName.endsWith(".md") || lowerName.endsWith(".csv") || lowerName.endsWith(".json")) {
-      extracted = Buffer.from(file.data, "base64").toString("utf8");
-    } else if (lowerName.endsWith(".docx")) {
-      try {
-        const mammoth = await import("mammoth");
-        const result = await mammoth.extractRawText({ path: dest });
-        extracted = result.value || "";
-      } catch (docErr) {
-        console.error("DOCX extraction error:", docErr);
-      }
-    } else if (lowerName.endsWith(".pdf")) {
-      try {
-        const { PDFParse } = await import("pdf-parse");
-        const dataBuffer = fs.readFileSync(dest);
-        const parser = new PDFParse({ data: dataBuffer });
-        const res = await parser.getText();
-        extracted = res?.text || (typeof res === "string" ? res : "");
-        if (typeof parser.destroy === "function") await parser.destroy();
-      } catch (pdfErr) {
-        console.error("PDF extraction error:", pdfErr);
-      }
-    }
-    saved.push({
-      id: `f_${Date.now()}_${Math.random().toString(16).slice(2)}`,
-      name: file.name,
-      path: dest,
-      size: file.size,
-      extracted: extracted.slice(0, 20000),
-      uploadedAt: new Date().toISOString()
-    });
-  }
-  workspace.files = [...(workspace.files || []), ...saved];
-  writeJson("workspace.json", workspace);
-  return workspace.files;
-});
-
-ipcMain.handle("files:remove", (_e, id) => {
-  requireSession();
-  const workspace = readJson("workspace.json", { files: [] });
-  const found = (workspace.files || []).find((f) => f.id === id);
-  if (found?.path && fs.existsSync(found.path)) fs.unlinkSync(found.path);
-  workspace.files = (workspace.files || []).filter((f) => f.id !== id);
-  writeJson("workspace.json", workspace);
-  return workspace.files;
 });
 
 ipcMain.handle("files:pick-downloads", async () => {
@@ -756,7 +854,7 @@ function isDomainPermitted(targetUrl) {
     : DEFAULT_CRAWL_PERMISSIONS;
   return allowed.some((d) => {
     const clean = String(d || "").toLowerCase().trim();
-    return clean && (host === clean || host.endsWith(`.${clean}`) || clean.includes(host));
+    return Boolean(clean) && (host === clean || host.endsWith(`.${clean}`));
   });
 }
 
@@ -773,9 +871,8 @@ function tickAutoCrawl() {
 ipcMain.handle("crawl:background", async (_e, payload) => {
   requireSession();
   const targetUrl = String(payload?.url || "").trim();
-  const script = String(payload?.script || "");
-  if (!targetUrl || !script) {
-    throw new Error("Target URL and crawler script are required.");
+  if (!targetUrl) {
+    throw new Error("Target URL is required.");
   }
   let parsed;
   try {
@@ -829,7 +926,7 @@ ipcMain.handle("crawl:background", async (_e, payload) => {
 
     const finalUrl = crawlWin.webContents.getURL();
     const pageTitle = crawlWin.webContents.getTitle();
-    const result = await crawlWin.webContents.executeJavaScript(script, true);
+    const result = await crawlWin.webContents.executeJavaScript(UNIVERSAL_CRAWLER_SCRIPT, true);
     return {
       skipped: false,
       tasks: Array.isArray(result?.tasks) ? result.tasks : [],
@@ -842,6 +939,23 @@ ipcMain.handle("crawl:background", async (_e, payload) => {
       crawlWin.destroy();
     }
     autoCrawlInFlight = false;
+  }
+});
+
+ipcMain.handle("app:check-updates", async () => {
+  if (!app.isPackaged) {
+    return { status: "dev", message: "Update checks are only active in packaged builds." };
+  }
+  try {
+    const { autoUpdater } = await import("electron-updater");
+    const result = await autoUpdater.checkForUpdatesAndNotify();
+    return {
+      status: "checked",
+      version: result?.updateInfo?.version || app.getVersion()
+    };
+  } catch (err) {
+    logEvent("WARN", "Update check unavailable", err?.message || err);
+    return { status: "unavailable", message: "Auto-updater is not configured yet." };
   }
 });
 

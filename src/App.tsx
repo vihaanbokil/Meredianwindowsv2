@@ -288,8 +288,7 @@ export default function App() {
     setAutoCrawling(true);
     try {
       const result = await api().invoke("crawl:background", {
-        url: targetUrl,
-        script: UNIVERSAL_CRAWLER_SCRIPT
+        url: targetUrl
       });
       if (result?.skipped) return;
 
@@ -3577,8 +3576,14 @@ function Settings({
   const [school, setSchool] = useState(user.school);
   const [schoolGmail, setSchoolGmail] = useState(user.schoolGmail || user.email);
   const [profileMsg, setProfileMsg] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [passwordMsg, setPasswordMsg] = useState("");
+  const [backupMsg, setBackupMsg] = useState("");
   const [newDomain, setNewDomain] = useState("");
   const [crawlTargetInput, setCrawlTargetInput] = useState(autoCrawlUrl);
+  const importInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     setCrawlTargetInput(autoCrawlUrl);
@@ -3633,6 +3638,42 @@ function Settings({
     dlAnchor.click();
   }
 
+  async function importBackup(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      const imported = await api().invoke("workspace:import", parsed);
+      onPersist(imported);
+      setBackupMsg("Backup imported successfully.");
+      setTimeout(() => setBackupMsg(""), 3500);
+    } catch (err) {
+      setBackupMsg(err instanceof Error ? err.message : "Failed to import backup.");
+    }
+  }
+
+  async function changePassword() {
+    if (!currentPassword || newPassword.length < 6) {
+      setPasswordMsg("Enter current password and a new password of at least 6 characters.");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordMsg("New passwords do not match.");
+      return;
+    }
+    try {
+      await api().invoke("auth:change-password", { currentPassword, newPassword });
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPasswordMsg("Master password updated and Tide Vault re-encrypted.");
+      setTimeout(() => setPasswordMsg(""), 4000);
+    } catch (err) {
+      setPasswordMsg(err instanceof Error ? err.message : "Could not update password.");
+    }
+  }
+
   return (
     <>
       <div className="topbar">
@@ -3676,6 +3717,43 @@ function Settings({
           <button className="btn tiny" onClick={saveProfile}>
             Update Profile
           </button>
+
+          <div style={{ marginTop: 18, borderTop: "1px solid var(--line)", paddingTop: 14 }}>
+            <b style={{ fontSize: 13, display: "block", marginBottom: 8 }}>Change Master Password</b>
+            <label className="field">
+              <span>Current Password</span>
+              <input
+                type="password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Current master password"
+              />
+            </label>
+            <div className="grid two" style={{ gap: 10 }}>
+              <label className="field">
+                <span>New Password</span>
+                <input
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Min 6 characters"
+                />
+              </label>
+              <label className="field">
+                <span>Confirm New Password</span>
+                <input
+                  type="password"
+                  value={confirmPassword}
+                  onChange={(e) => setConfirmPassword(e.target.value)}
+                  placeholder="Repeat new password"
+                />
+              </label>
+            </div>
+            {passwordMsg && <p className="muted" style={{ fontSize: 13, color: "var(--accent)" }}>{passwordMsg}</p>}
+            <button className="btn tiny ghost" onClick={changePassword}>
+              Update Master Password
+            </button>
+          </div>
         </div>
 
         <div className="panel card" style={{ display: "flex", flexDirection: "column", justifyContent: "space-between" }}>
@@ -3699,16 +3777,27 @@ function Settings({
               <input type="checkbox" checked={openAtLogin} onChange={(e) => onAuto(e.target.checked)} />
             </label>
             <p className="muted" style={{ marginTop: 12, fontSize: 13, lineHeight: 1.55 }}>
-              Open anytime with <b>Win + Alt + M</b> or <b>Ctrl + Alt + M</b>. Closing the window minimizes Meredian to the
+              Open anytime with <b>Ctrl + Alt + M</b> or <b>Alt + Shift + M</b>. Closing the window minimizes Meredian to the
               system tray so shortcuts and difficulty-based reminders remain active.
             </p>
           </div>
 
           <div style={{ marginTop: 18, borderTop: "1px solid var(--line)", paddingTop: 14 }}>
             <b style={{ fontSize: 13 }}>Data Management</b>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".json,application/json"
+              style={{ display: "none" }}
+              onChange={importBackup}
+            />
+            {backupMsg && <p className="muted" style={{ fontSize: 12, marginTop: 6, color: "var(--accent)" }}>{backupMsg}</p>}
             <div className="row" style={{ marginTop: 10 }}>
               <button className="btn tiny ghost" onClick={exportBackup}>
                 Export Backup (JSON)
+              </button>
+              <button className="btn tiny ghost" onClick={() => importInputRef.current?.click()}>
+                Import Backup (JSON)
               </button>
               <button
                 className="btn tiny danger ghost"

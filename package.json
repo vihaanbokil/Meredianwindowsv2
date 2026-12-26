@@ -70,10 +70,13 @@
           ]
         }
       ],
-      "artifactName": "Meredian-${version}-${os}-${arch}.${ext}",
       "icon": "electron/icon.ico"
     },
+    "portable": {
+      "artifactName": "Meredian-${version}-${os}-${arch}-portable.${ext}"
+    },
     "nsis": {
+      "artifactName": "Meredian-${version}-${os}-${arch}-setup.${ext}",
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,

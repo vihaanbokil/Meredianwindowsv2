@@ -1191,7 +1191,11 @@ ipcMain.handle("app:check-updates", async () => {
     return { status: "dev", message: "Update checks are only active in packaged builds." };
   }
   try {
-    const { autoUpdater } = await import("electron-updater");
+    const updaterMod = await import("electron-updater");
+    const autoUpdater = updaterMod.autoUpdater || updaterMod.default?.autoUpdater;
+    if (!autoUpdater) {
+      throw new Error("electron-updater autoUpdater export not found.");
+    }
     const result = await autoUpdater.checkForUpdatesAndNotify();
     return {
       status: "checked",
@@ -1199,7 +1203,7 @@ ipcMain.handle("app:check-updates", async () => {
     };
   } catch (err) {
     logEvent("WARN", "Update check unavailable", err?.message || err);
-    return { status: "unavailable", message: "Auto-updater is not configured yet." };
+    return { status: "unavailable", message: err?.message || "Auto-updater is not configured yet." };
   }
 });
 

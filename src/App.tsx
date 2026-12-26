@@ -47,6 +47,7 @@ import { parseCsv, parseGmailText, parseIcs, rescheduleFromCurriculum } from "./
 import { formatDay, formatTime, isValidDate, monthMatrix, pad, reminderCopy, sameDay, toInputDate, uid } from "./lib/dates";
 import {
   UNIVERSAL_CRAWLER_SCRIPT,
+  PREPARE_PAGE_FOR_CRAWL_SCRIPT,
   rankAndEnrichWebTasks,
   rateAcademicDifficultyAndGrade,
   type RankedAcademicTask
@@ -220,6 +221,7 @@ export default function App() {
   const [notice, setNotice] = useState("");
   const [autoCrawlEnabled, setAutoCrawlEnabled] = useState(false);
   const [autoCrawlUrl, setAutoCrawlUrl] = useState("");
+  const [autoCrawlUrls, setAutoCrawlUrls] = useState<string[]>([]);
   const [autoCrawlLastRun, setAutoCrawlLastRun] = useState<number | null>(null);
   const [autoCrawlStatus, setAutoCrawlStatus] = useState("");
   const [autoCrawling, setAutoCrawling] = useState(false);
@@ -227,6 +229,7 @@ export default function App() {
   const userRef = useRef<User | null>(null);
   const workspaceRef = useRef<Workspace>(workspace);
   const autoCrawlUrlRef = useRef<string>(autoCrawlUrl);
+  const autoCrawlUrlsRef = useRef<string[]>(autoCrawlUrls);
   useEffect(() => {
     userRef.current = user;
   }, [user]);
@@ -236,6 +239,9 @@ export default function App() {
   useEffect(() => {
     autoCrawlUrlRef.current = autoCrawlUrl;
   }, [autoCrawlUrl]);
+  useEffect(() => {
+    autoCrawlUrlsRef.current = autoCrawlUrls;
+  }, [autoCrawlUrls]);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -255,6 +261,12 @@ export default function App() {
         setOpenAtLogin(settings?.openAtLogin !== false);
         setAutoCrawlEnabled(Boolean(settings?.autoCrawlEnabled));
         setAutoCrawlUrl(settings?.autoCrawlUrl || "");
+        const loadedUrls = Array.isArray(settings?.autoCrawlUrls) && settings.autoCrawlUrls.length > 0
+          ? settings.autoCrawlUrls.filter((u: unknown) => typeof u === "string" && u.trim())
+          : settings?.autoCrawlUrl
+          ? [String(settings.autoCrawlUrl)]
+          : [];
+        setAutoCrawlUrls(loadedUrls);
         setAutoCrawlLastRun(settings?.autoCrawlLastRun || null);
         setAutoCrawlStatus(settings?.autoCrawlLastStatus || "");
         const session = await api().invoke("auth:session");
@@ -279,65 +291,104 @@ export default function App() {
     return () => clearTimeout(t);
   }, []);
 
-  async function runAutoCrawl(targetUrlOverride?: string) {
+  async function runAutoCrawl(targetUrlOverride?: string | string[]) {
     const activeUser = userRef.current;
     const currentWs = workspaceRef.current;
-    const rawTarget = (targetUrlOverride || autoCrawlUrlRef.current || currentWs.lms.portalUrl || "").trim();
-    if (!activeUser || !rawTarget) return;
-    const targetUrl = rawTarget.startsWith("http") ? rawTarget : `https://${rawTarget}`;
+    const rawList = Array.isArray(targetUrlOverride)
+      ? targetUrlOverride
+      : typeof targetUrlOverride === "string" && targetUrlOverride.trim()
+      ? [targetUrlOverride]
+      : autoCrawlUrlsRef.current.length > 0
+      ? autoCrawlUrlsRef.current
+      : autoCrawlUrlRef.current
+      ? [autoCrawlUrlRef.current]
+      : currentWs.lms.portalUrl
+      ? [currentWs.lms.portalUrl]
+      : [];
+
+    const targets = Array.from(
+      new Set(
+        rawList
+          .map((u) => String(u || "").trim())
+          .filter(Boolean)
+          .map((u) => (u.startsWith("http") ? u : `https://${u}`))
+      )
+    );
+    if (!activeUser || targets.length === 0) return;
+
     setAutoCrawling(true);
     try {
-      const result = await api().invoke("crawl:background", {
-        url: targetUrl
-      });
-      if (result?.skipped) return;
+      const makeTaskKey = (t: { title?: string; subject?: string }) =>
+        `${String(t.title || "").toLowerCase().trim()}|${String(t.subject || "").toLowerCase().trim()}`;
+      const existingKeys = new Set(currentWs.tasks.map((t) => makeTaskKey(t)));
+      const aggregatedNewTasks: Task[] = [];
+      let totalSeen = 0;
+      let loginSkipped = 0;
+      let errors = 0;
 
-      const rawTasks = result?.tasks || [];
-      const finalUrl = String(result?.finalUrl || targetUrl).toLowerCase();
-      const pageTitle = String(result?.title || "");
-      const isLogin =
-        !rawTasks.length &&
-        (finalUrl.includes("login") ||
-          finalUrl.includes("signin") ||
-          finalUrl.includes("accounts.google") ||
-          /sign in|login/i.test(pageTitle));
+      for (const targetUrl of targets) {
+        try {
+          const result = await api().invoke("crawl:background", { url: targetUrl });
+          if (result?.skipped) continue;
+
+          const rawTasks = result?.tasks || [];
+          const finalUrl = String(result?.finalUrl || targetUrl).toLowerCase();
+          const pageTitle = String(result?.title || "");
+          const isLogin =
+            !rawTasks.length &&
+            (finalUrl.includes("login") ||
+              finalUrl.includes("signin") ||
+              finalUrl.includes("accounts.google") ||
+              /sign in|login/i.test(pageTitle));
+
+          if (isLogin) {
+            loginSkipped++;
+            continue;
+          }
+          totalSeen += rawTasks.length;
+
+          const host = new URL(targetUrl).hostname.toLowerCase();
+          const defaultSubject = host.includes("classroom")
+            ? "Google Classroom"
+            : host.includes("toddle")
+            ? "Toddle LMS"
+            : host.includes("canvas")
+            ? "Canvas LMS"
+            : host.includes("managebac")
+            ? "ManageBac"
+            : host || "Academic Page";
+
+          const enriched = rankAndEnrichWebTasks(rawTasks, defaultSubject);
+          for (const task of enriched) {
+            const key = makeTaskKey(task);
+            if (!task.title || existingKeys.has(key)) continue;
+            existingKeys.add(key);
+            aggregatedNewTasks.push(task);
+          }
+        } catch {
+          errors++;
+        }
+      }
 
       const now = Date.now();
       let statusMsg = "";
-
-      if (isLogin) {
+      if (aggregatedNewTasks.length > 0) {
+        const nextWs = {
+          ...currentWs,
+          tasks: [...currentWs.tasks, ...aggregatedNewTasks]
+        };
+        await persist(nextWs);
+        const msg = `Imported ${aggregatedNewTasks.length} new assignment${aggregatedNewTasks.length === 1 ? "" : "s"} from ${targets.length} portal${targets.length === 1 ? "" : "s"}.`;
+        statusMsg = msg;
+        api().invoke("notify:show", { title: "Meredian · Auto-Crawl", body: msg }).catch(() => undefined);
+      } else if (loginSkipped === targets.length) {
         statusMsg = "Skipped: LMS requires sign-in in Study Browser.";
-      } else if (!rawTasks.length) {
-        statusMsg = `Checked ${new URL(targetUrl).hostname} — no new assignments found.`;
+      } else if (errors === targets.length) {
+        statusMsg = "Error: Could not crawl configured URL(s). Check Logs or Permitted Domains.";
+      } else if (totalSeen > 0) {
+        statusMsg = `Checked ${targets.length} portal${targets.length === 1 ? "" : "s"} — all ${totalSeen} assignment${totalSeen === 1 ? "" : "s"} already synced.`;
       } else {
-        const host = new URL(targetUrl).hostname.toLowerCase();
-        const defaultSubject = host.includes("classroom")
-          ? "Google Classroom"
-          : host.includes("toddle")
-          ? "Toddle LMS"
-          : host.includes("canvas")
-          ? "Canvas LMS"
-          : host.includes("managebac")
-          ? "ManageBac"
-          : host || "Academic Page";
-        const existingTitles = new Set(currentWs.tasks.map((t) => t.title.toLowerCase().trim()));
-        const freshRawTasks = rawTasks.filter(
-          (t: { title?: string }) => t.title && !existingTitles.has(t.title.toLowerCase().trim())
-        );
-
-        if (freshRawTasks.length > 0) {
-          const newTasks = rankAndEnrichWebTasks(freshRawTasks, defaultSubject);
-          const nextWs = {
-            ...currentWs,
-            tasks: [...currentWs.tasks, ...newTasks]
-          };
-          await persist(nextWs);
-          const msg = `Imported ${newTasks.length} new assignment${newTasks.length === 1 ? "" : "s"} from ${host}.`;
-          statusMsg = msg;
-          api().invoke("notify:show", { title: "Meredian · Auto-Crawl", body: msg }).catch(() => undefined);
-        } else {
-          statusMsg = `Checked ${host} — all ${rawTasks.length} assignment${rawTasks.length === 1 ? "" : "s"} already synced.`;
-        }
+        statusMsg = `Checked ${targets.length} portal${targets.length === 1 ? "" : "s"} — no new assignments found.`;
       }
 
       setAutoCrawlLastRun(now);
@@ -346,17 +397,6 @@ export default function App() {
         .invoke("settings:set", {
           autoCrawlLastRun: now,
           autoCrawlLastStatus: statusMsg
-        })
-        .catch(() => undefined);
-    } catch (err) {
-      const now = Date.now();
-      const errMsg = err instanceof Error ? err.message : "Auto-crawl failed.";
-      setAutoCrawlLastRun(now);
-      setAutoCrawlStatus(`Error: ${errMsg}`);
-      api()
-        .invoke("settings:set", {
-          autoCrawlLastRun: now,
-          autoCrawlLastStatus: `Error: ${errMsg}`
         })
         .catch(() => undefined);
     } finally {
@@ -368,7 +408,7 @@ export default function App() {
     if (!window.meredian) return;
     const offNotice = window.meredian.on("notice", (data) => setNotice(`${data.title}: ${data.body}`));
     const offAutoCrawl = window.meredian.on("auto-crawl:trigger", (data) => {
-      runAutoCrawl(data?.url);
+      runAutoCrawl(Array.isArray(data?.urls) && data.urls.length ? data.urls : data?.url);
     });
     return () => {
       offNotice();
@@ -511,27 +551,37 @@ export default function App() {
         openAtLogin={openAtLogin}
         autoCrawlEnabled={autoCrawlEnabled}
         autoCrawlUrl={autoCrawlUrl || workspace.lms.portalUrl || "https://classroom.google.com"}
+        autoCrawlUrls={autoCrawlUrls}
         autoCrawlLastRun={autoCrawlLastRun}
         autoCrawlStatus={autoCrawlStatus}
         autoCrawling={autoCrawling}
         onAutoCrawlToggle={async (enabled, targetUrl) => {
           const cleanUrl = (targetUrl || autoCrawlUrl || workspace.lms.portalUrl || "https://classroom.google.com").trim();
           const normalized = cleanUrl.startsWith("http") ? cleanUrl : `https://${cleanUrl}`;
+          const nextUrls = autoCrawlUrls.length > 0 ? autoCrawlUrls : [normalized];
           setAutoCrawlEnabled(enabled);
-          setAutoCrawlUrl(normalized);
+          setAutoCrawlUrl(nextUrls[0]);
+          setAutoCrawlUrls(nextUrls);
           if (enabled) {
             try {
-              const host = new URL(normalized).hostname.toLowerCase();
-              const perms = workspace.crawlPermissions || [
+              const perms = new Set(workspace.crawlPermissions || [
                 "classroom.google.com",
                 "web.toddleapp.com",
                 "canvas.instructure.com",
                 "managebac.com",
                 "mail.google.com",
                 "google.com"
-              ];
-              if (host && !perms.some((d) => host === d || host.endsWith(`.${d}`))) {
-                await persist({ ...workspace, crawlPermissions: [...perms, host] });
+              ]);
+              let added = false;
+              for (const u of nextUrls) {
+                const host = new URL(u).hostname.toLowerCase();
+                if (host && ![...perms].some((d) => host === d || host.endsWith(`.${d}`))) {
+                  perms.add(host);
+                  added = true;
+                }
+              }
+              if (added) {
+                await persist({ ...workspace, crawlPermissions: [...perms] });
               }
             } catch {
               /* invalid URL handled in Settings UI */
@@ -539,14 +589,18 @@ export default function App() {
           }
           await api().invoke("settings:set", {
             autoCrawlEnabled: enabled,
-            autoCrawlUrl: normalized,
+            autoCrawlUrl: nextUrls[0],
+            autoCrawlUrls: nextUrls,
             autoCrawlIntervalMinutes: 30
           });
         }}
         onAutoCrawlUrlSave={async (targetUrl) => {
           const cleanUrl = targetUrl.trim();
+          if (!cleanUrl) return;
           const normalized = cleanUrl.startsWith("http") ? cleanUrl : `https://${cleanUrl}`;
-          setAutoCrawlUrl(normalized);
+          const nextUrls = Array.from(new Set([...autoCrawlUrls, normalized]));
+          setAutoCrawlUrl(nextUrls[0]);
+          setAutoCrawlUrls(nextUrls);
           try {
             const host = new URL(normalized).hostname.toLowerCase();
             const perms = workspace.crawlPermissions || [
@@ -564,11 +618,24 @@ export default function App() {
             /* keep URL */
           }
           await api().invoke("settings:set", {
-            autoCrawlUrl: normalized,
+            autoCrawlUrl: nextUrls[0],
+            autoCrawlUrls: nextUrls,
             autoCrawlIntervalMinutes: 30
           });
         }}
-        onRunAutoCrawlNow={(targetUrl) => runAutoCrawl(targetUrl)}
+        onAutoCrawlUrlRemove={async (urlToRemove) => {
+          const nextUrls = autoCrawlUrls.filter((u) => u !== urlToRemove);
+          setAutoCrawlUrls(nextUrls);
+          setAutoCrawlUrl(nextUrls[0] || "");
+          await api().invoke("settings:set", {
+            autoCrawlUrl: nextUrls[0] || "",
+            autoCrawlUrls: nextUrls,
+            autoCrawlIntervalMinutes: 30
+          });
+        }}
+        onRunAutoCrawlNow={(targetUrl) =>
+          runAutoCrawl(autoCrawlUrls.length > 0 ? autoCrawlUrls : targetUrl)
+        }
         onUserUpdate={(updated) => setUser(updated)}
         onTheme={changeTheme}
         onPersist={persist}
@@ -663,150 +730,408 @@ export default function App() {
   );
 }
 
-const TUTORIAL_STEPS = [
+type TutorialStepId = "helm" | "browser" | "focus" | "calendar" | "vault";
+
+const TUTORIAL_STEPS: {
+  id: TutorialStepId;
+  nav: string;
+  title: string;
+  actionLabel: string;
+  hint: string;
+}[] = [
   {
     id: "helm",
     nav: "Helm",
-    title: "Track deadlines in one place",
-    hint: "Click Helm in the sidebar to see upcoming Toddle & Gmail assignments with difficulty ratings."
+    title: "Manage upcoming assignments",
+    actionLabel: "Check off an assignment below to complete it",
+    hint: "Your Helm ranks deadlines by due date and difficulty. Toggle any task done or add a quick one."
   },
   {
     id: "browser",
     nav: "Study Browser",
-    title: "Sync your school portals",
-    hint: "Click Study Browser to sign in to Toddle, Classroom, or Gmail and auto-import tasks."
+    title: "Detect & import portal tasks",
+    actionLabel: "Select a school portal and click Crawl Page",
+    hint: "Sign in once inside Study Browser — Meredian scans the page and auto-imports new assignments into your queue."
+  },
+  {
+    id: "focus",
+    nav: "Deep Focus",
+    title: "Run a distraction-free session",
+    actionLabel: "Switch timer mode or click Start Focus",
+    hint: "Choose Pomodoro or Timer mode, seal distracting apps, and get a subtle chime when the session ends."
   },
   {
     id: "calendar",
     nav: "Calendar",
-    title: "Plan deadlines and study blocks",
-    hint: "Click Calendar to view your schedule, block study time, and import .ics or CSV feeds."
+    title: "Review schedule & deadlines",
+    actionLabel: "Switch between Month and List view",
+    hint: "Flip between Month grid and List view to spot crunch days and undated assignments at a glance."
   },
   {
     id: "vault",
     nav: "Saved Logins",
     title: "Keep credentials encrypted locally",
-    hint: "Click Saved Logins to store school portal passwords with AES-256-GCM encryption on this PC."
+    actionLabel: "Click Reveal to test the encrypted vault preview",
+    hint: "Passwords stay AES-256-GCM encrypted on this PC. Press Ctrl+Alt+M or Alt+Shift+M anytime to summon Meredian."
   }
 ];
 
 function TutorialIntro({ onDone }: { onDone: () => void }) {
-  const [step, setStep] = useState(0);
-  const [playing, setPlaying] = useState(true);
-  const [hasVideo, setHasVideo] = useState(true);
+  const [stepIdx, setStepIdx] = useState(0);
+  const [completed, setCompleted] = useState<Partial<Record<TutorialStepId, boolean>>>({});
+
+  // Step 1: Helm interactive state
+  const [sampleTasks, setSampleTasks] = useState([
+    { id: "t1", title: "Biology IA Draft", subject: "IB Biology", due: "Tomorrow", diff: 4, done: false },
+    { id: "t2", title: "Calculus Problem Set 5", subject: "Math AA", due: "In 3 days", diff: 3, done: false }
+  ]);
+  const [newTaskText, setNewTaskText] = useState("");
+
+  // Step 2: Study Browser interactive state
+  const [portal, setPortal] = useState("classroom.google.com");
+  const [crawledTasks, setCrawledTasks] = useState<string[]>([]);
+
+  // Step 3: Deep Focus interactive state
+  const [focusMode, setFocusMode] = useState<"pomodoro" | "timer">("pomodoro");
+  const [focusRunning, setFocusRunning] = useState(false);
+  const [focusSeconds, setFocusSeconds] = useState(25 * 60);
+
+  // Step 4: Calendar interactive state
+  const [calView, setCalView] = useState<"month" | "list">("month");
+
+  // Step 5: Vault interactive state
+  const [showVaultPass, setShowVaultPass] = useState(false);
+
+  const current = TUTORIAL_STEPS[stepIdx];
+  const doneCount = TUTORIAL_STEPS.filter((s) => completed[s.id]).length;
+
+  const markDone = (id: TutorialStepId) => {
+    setCompleted((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
+  };
 
   useEffect(() => {
-    if (hasVideo || !playing) return;
+    if (!focusRunning) return;
     const id = setInterval(() => {
-      setStep((prev) => (prev + 1) % TUTORIAL_STEPS.length);
-    }, 4500);
+      setFocusSeconds((s) => (s > 0 ? s - 1 : 0));
+    }, 1000);
     return () => clearInterval(id);
-  }, [hasVideo, playing]);
+  }, [focusRunning]);
 
-  const current = TUTORIAL_STEPS[step];
+  const mins = String(Math.floor(focusSeconds / 60)).padStart(2, "0");
+  const secs = String(focusSeconds % 60).padStart(2, "0");
 
   return (
     <div className="auth">
       <div className="panel tutorial-card">
         <div className="tutorial-head">
           <div>
-            <p className="kicker">Welcome to Meredian</p>
-            <h2 style={{ margin: "4px 0 0" }}>Quick Tour Before You Sign In</h2>
+            <p className="kicker">Interactive Walkthrough · {doneCount} / {TUTORIAL_STEPS.length} tried</p>
+            <h2 style={{ margin: "4px 0 0" }}>Try Meredian&apos;s Interface</h2>
           </div>
           <button type="button" className="btn ghost" onClick={onDone}>
-            Skip
+            Skip Tour
           </button>
         </div>
 
-        {hasVideo ? (
-          <div className="tutorial-video-wrap">
-            <video
-              className="tutorial-video"
-              src="./tutorial.mp4"
-              autoPlay
-              controls
-              playsInline
-              onEnded={onDone}
-              onError={() => setHasVideo(false)}
-            />
-          </div>
-        ) : (
-          <div className="tutorial-stage">
-            <div className="tutorial-mock-nav">
-              {TUTORIAL_STEPS.map((item, idx) => (
+        <div className="tutorial-progress">
+          <div
+            className="tutorial-progress-bar"
+            style={{ width: `${Math.round((doneCount / TUTORIAL_STEPS.length) * 100)}%` }}
+          />
+        </div>
+
+        <div className="tutorial-stage">
+          <div className="tutorial-mock-nav">
+            {TUTORIAL_STEPS.map((item, idx) => {
+              const isDone = Boolean(completed[item.id]);
+              return (
                 <button
                   key={item.id}
                   type="button"
-                  className={`tutorial-mock-item ${idx === step ? "active" : ""}`}
-                  onClick={() => {
-                    setStep(idx);
-                    setPlaying(false);
-                  }}
+                  className={`tutorial-mock-item ${idx === stepIdx ? "active" : ""} ${isDone ? "done" : ""}`}
+                  onClick={() => setStepIdx(idx)}
                 >
                   <span className="tutorial-dot-indicator" />
-                  <span>{item.nav}</span>
+                  <span style={{ flex: 1 }}>{item.nav}</span>
+                  {isDone && <Check size={14} />}
                 </button>
-              ))}
-            </div>
-            <div className="tutorial-preview">
+              );
+            })}
+          </div>
+
+          <div className="tutorial-preview">
+            <div className="tutorial-step-header">
               <span className="status-pill">
-                <Sparkles size={12} /> Click &ldquo;{current.nav}&rdquo;
+                <Sparkles size={12} /> Step {stepIdx + 1} · {current.nav}
               </span>
-              <h3 style={{ margin: "12px 0 6px" }}>{current.title}</h3>
-              <p className="muted" style={{ margin: 0, lineHeight: 1.55 }}>
-                {current.hint}
-              </p>
+              {completed[current.id] && (
+                <span className="tutorial-done-badge">
+                  <Check size={12} /> Completed
+                </span>
+              )}
+            </div>
+
+            <h3 style={{ margin: "10px 0 4px" }}>{current.title}</h3>
+            <p className="muted" style={{ margin: "0 0 12px", fontSize: 13, lineHeight: 1.5 }}>
+              {current.hint}
+            </p>
+            <div className="tutorial-action-prompt">{current.actionLabel}</div>
+
+            <div className="tutorial-sandbox">
+              {current.id === "helm" && (
+                <div className="tutorial-sandbox-col">
+                  {sampleTasks.map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={`tutorial-task-row ${t.done ? "done" : ""}`}
+                      onClick={() => {
+                        setSampleTasks((prev) =>
+                          prev.map((item) => (item.id === t.id ? { ...item, done: !item.done } : item))
+                        );
+                        markDone("helm");
+                      }}
+                    >
+                      <span className={`tutorial-check ${t.done ? "checked" : ""}`}>
+                        {t.done && <Check size={12} />}
+                      </span>
+                      <span style={{ flex: 1, textAlign: "left" }}>
+                        <strong style={{ display: "block", fontSize: 13, textDecoration: t.done ? "line-through" : "none" }}>
+                          {t.title}
+                        </strong>
+                        <span className="muted" style={{ fontSize: 11 }}>{t.subject} · {t.due}</span>
+                      </span>
+                      <span className="pill">D{t.diff}</span>
+                    </button>
+                  ))}
+                  <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                    <input
+                      className="input"
+                      style={{ flex: 1, padding: "7px 10px", fontSize: 12 }}
+                      placeholder="Add a sample task..."
+                      value={newTaskText}
+                      onChange={(e) => setNewTaskText(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && newTaskText.trim()) {
+                          setSampleTasks((prev) => [
+                            ...prev,
+                            { id: `t-${Date.now()}`, title: newTaskText.trim(), subject: "Quick Task", due: "Today", diff: 2, done: false }
+                          ]);
+                          setNewTaskText("");
+                          markDone("helm");
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="btn tiny"
+                      onClick={() => {
+                        if (!newTaskText.trim()) return;
+                        setSampleTasks((prev) => [
+                          ...prev,
+                          { id: `t-${Date.now()}`, title: newTaskText.trim(), subject: "Quick Task", due: "Today", diff: 2, done: false }
+                        ]);
+                        setNewTaskText("");
+                        markDone("helm");
+                      }}
+                    >
+                      Add
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {current.id === "browser" && (
+                <div className="tutorial-sandbox-col">
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {[
+                      { label: "Google Classroom", url: "classroom.google.com" },
+                      { label: "Toddle LMS", url: "web.toddleapp.com" },
+                      { label: "Canvas", url: "canvas.instructure.com" }
+                    ].map((p) => (
+                      <button
+                        key={p.url}
+                        type="button"
+                        className={`btn tiny ${portal === p.url ? "" : "ghost"}`}
+                        onClick={() => {
+                          setPortal(p.url);
+                          setCrawledTasks([]);
+                        }}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="tutorial-url-bar">
+                    <span className="muted" style={{ fontSize: 12 }}>https://{portal}</span>
+                    <button
+                      type="button"
+                      className="btn tiny"
+                      onClick={() => {
+                        setCrawledTasks([
+                          `Detected on ${portal}: Essay Outline (Due Fri)`,
+                          `Detected on ${portal}: Lab Report Data Check (Due Mon)`
+                        ]);
+                        markDone("browser");
+                      }}
+                    >
+                      <RotateCw size={12} /> Crawl Page
+                    </button>
+                  </div>
+                  {crawledTasks.length > 0 && (
+                    <div className="tutorial-result-list">
+                      {crawledTasks.map((line) => (
+                        <div key={line} className="tutorial-result-item">
+                          <Check size={12} /> <span>{line}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {current.id === "focus" && (
+                <div className="tutorial-sandbox-col" style={{ alignItems: "center", textAlign: "center" }}>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      className={`btn tiny ${focusMode === "pomodoro" ? "" : "ghost"}`}
+                      onClick={() => {
+                        setFocusMode("pomodoro");
+                        setFocusRunning(false);
+                        setFocusSeconds(25 * 60);
+                        markDone("focus");
+                      }}
+                    >
+                      Pomodoro (25m)
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn tiny ${focusMode === "timer" ? "" : "ghost"}`}
+                      onClick={() => {
+                        setFocusMode("timer");
+                        setFocusRunning(false);
+                        setFocusSeconds(45 * 60);
+                        markDone("focus");
+                      }}
+                    >
+                      Deep Block (45m)
+                    </button>
+                  </div>
+                  <div className="tutorial-timer-display">{mins}:{secs}</div>
+                  <button
+                    type="button"
+                    className="btn tiny"
+                    onClick={() => {
+                      setFocusRunning((r) => !r);
+                      markDone("focus");
+                    }}
+                  >
+                    {focusRunning ? <><Pause size={13} /> Pause Focus</> : <><Play size={13} /> Start Focus</>}
+                  </button>
+                </div>
+              )}
+
+              {current.id === "calendar" && (
+                <div className="tutorial-sandbox-col">
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      className={`btn tiny ${calView === "month" ? "" : "ghost"}`}
+                      onClick={() => {
+                        setCalView("month");
+                        markDone("calendar");
+                      }}
+                    >
+                      Month Grid
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn tiny ${calView === "list" ? "" : "ghost"}`}
+                      onClick={() => {
+                        setCalView("list");
+                        markDone("calendar");
+                      }}
+                    >
+                      List View
+                    </button>
+                  </div>
+                  {calView === "month" ? (
+                    <div className="tutorial-cal-grid">
+                      {["M", "T", "W", "T", "F", "S", "S"].map((d, i) => (
+                        <div key={`${d}-${i}`} className="tutorial-cal-head">{d}</div>
+                      ))}
+                      {[21, 22, 23, 24, 25, 26, 27].map((day) => (
+                        <div key={day} className={`tutorial-cal-cell ${day === 23 || day === 25 ? "has-task" : ""}`}>
+                          <span>{day}</span>
+                          {day === 23 && <em className="tutorial-cal-dot" />}
+                          {day === 25 && <em className="tutorial-cal-dot" />}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="tutorial-result-list">
+                      <div className="tutorial-result-item"><strong>Wed 23:</strong> Biology IA Draft (D4)</div>
+                      <div className="tutorial-result-item"><strong>Fri 25:</strong> Calculus Problem Set 5 (D3)</div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {current.id === "vault" && (
+                <div className="tutorial-sandbox-col">
+                  <div className="tutorial-url-bar">
+                    <div>
+                      <strong style={{ display: "block", fontSize: 12 }}>School Gmail · student@school.edu</strong>
+                      <span className="muted" style={{ fontFamily: "IBM Plex Mono, monospace", fontSize: 12 }}>
+                        {showVaultPass ? "Demo-Vault-AES256!" : "••••••••••••••••"}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn tiny ghost"
+                      onClick={() => {
+                        setShowVaultPass((v) => !v);
+                        markDone("vault");
+                      }}
+                    >
+                      {showVaultPass ? "Hide" : "Reveal"}
+                    </button>
+                  </div>
+                  <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+                    Tip: In <strong>Settings</strong>, enable <strong>Auto-Crawl</strong> and <strong>Launch at Windows sign-in</strong> after signing in.
+                  </p>
+                </div>
+              )}
             </div>
           </div>
-        )}
+        </div>
 
         <div className="tutorial-foot">
-          {!hasVideo ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={() => setPlaying((p) => !p)}
-                title={playing ? "Pause tour" : "Play tour"}
-              >
-                {playing ? <Pause size={14} /> : <Play size={14} />}
-              </button>
-              <div className="tutorial-dots">
-                {TUTORIAL_STEPS.map((item, idx) => (
-                  <button
-                    key={item.id}
-                    type="button"
-                    aria-label={`Step ${idx + 1}`}
-                    className={`tutorial-dot ${idx === step ? "active" : ""}`}
-                    onClick={() => {
-                      setStep(idx);
-                      setPlaying(false);
-                    }}
-                  />
-                ))}
-              </div>
-            </div>
-          ) : (
-            <span className="muted" style={{ fontSize: 12 }}>
-              Watch the intro or skip straight to sign in.
-            </span>
-          )}
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="btn ghost"
+              disabled={stepIdx === 0}
+              onClick={() => setStepIdx((s) => Math.max(0, s - 1))}
+            >
+              Back
+            </button>
+          </div>
           <div style={{ display: "flex", gap: 10 }}>
-            {!hasVideo && step < TUTORIAL_STEPS.length - 1 && (
+            {stepIdx < TUTORIAL_STEPS.length - 1 ? (
               <button
                 type="button"
-                className="btn ghost"
-                onClick={() => {
-                  setStep((s) => s + 1);
-                  setPlaying(false);
-                }}
+                className="btn"
+                onClick={() => setStepIdx((s) => Math.min(TUTORIAL_STEPS.length - 1, s + 1))}
               >
-                Next <ArrowRight size={14} />
+                Next Step <ArrowRight size={14} />
+              </button>
+            ) : (
+              <button type="button" className="btn" onClick={onDone}>
+                Finish &amp; Sign In <ArrowRight size={14} />
               </button>
             )}
-            <button type="button" className="btn" onClick={onDone}>
-              Continue to Sign In <ArrowRight size={14} />
-            </button>
           </div>
         </div>
       </div>
@@ -1562,6 +1887,11 @@ function Passage({
       if (!webRef.current || typeof (webRef.current as any).executeJavaScript !== "function") {
         throw new Error("Embedded browser is initializing. Please wait a moment.");
       }
+      try {
+        await (webRef.current as any).executeJavaScript(PREPARE_PAGE_FOR_CRAWL_SCRIPT);
+      } catch {
+        /* ignore prep errors */
+      }
       const result = await (webRef.current as any).executeJavaScript(UNIVERSAL_CRAWLER_SCRIPT);
       const rawTasks = result?.tasks || [];
 
@@ -1592,9 +1922,15 @@ function Passage({
         ? "Canvas LMS"
         : currentDomain || "Academic Page";
 
-      const existingTitles = new Set(workspace.tasks.map((t) => t.title.toLowerCase().trim()));
+      const existingKeys = new Set(
+        workspace.tasks.map((t) => `${t.title.toLowerCase().trim()}|${String(t.subject || "").toLowerCase().trim()}`)
+      );
       const freshRawTasks = rawTasks.filter(
-        (t: { title?: string }) => t.title && !existingTitles.has(t.title.toLowerCase().trim())
+        (t: { title?: string; subject?: string }) => {
+          if (!t.title) return false;
+          const sub = String(t.subject || defaultSubject).toLowerCase().trim();
+          return !existingKeys.has(`${t.title.toLowerCase().trim()}|${sub}`);
+        }
       );
 
       if (!freshRawTasks.length) {
@@ -3540,11 +3876,13 @@ function Settings({
   openAtLogin,
   autoCrawlEnabled,
   autoCrawlUrl,
+  autoCrawlUrls,
   autoCrawlLastRun,
   autoCrawlStatus,
   autoCrawling,
   onAutoCrawlToggle,
   onAutoCrawlUrlSave,
+  onAutoCrawlUrlRemove,
   onRunAutoCrawlNow,
   onUserUpdate,
   onTheme,
@@ -3559,11 +3897,13 @@ function Settings({
   openAtLogin: boolean;
   autoCrawlEnabled: boolean;
   autoCrawlUrl: string;
+  autoCrawlUrls: string[];
   autoCrawlLastRun: number | null;
   autoCrawlStatus: string;
   autoCrawling: boolean;
   onAutoCrawlToggle: (enabled: boolean, targetUrl: string) => void;
   onAutoCrawlUrlSave: (targetUrl: string) => void;
+  onAutoCrawlUrlRemove: (targetUrl: string) => void;
   onRunAutoCrawlNow: (targetUrl: string) => void;
   onUserUpdate: (u: User) => void;
   onTheme: (id: ThemeId) => void;
@@ -3861,18 +4201,23 @@ function Settings({
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
           {LMS_OPTIONS.filter((opt) => opt.id !== "custom").map((opt) => {
-            const active = crawlTargetInput.trim().toLowerCase().startsWith(opt.url.toLowerCase());
+            const active = autoCrawlUrls.some((u) => u.toLowerCase().startsWith(opt.url.toLowerCase()));
             return (
               <button
                 key={opt.id}
                 type="button"
                 className={`btn tiny ${active ? "" : "ghost"}`}
                 onClick={() => {
-                  setCrawlTargetInput(opt.url);
-                  onAutoCrawlUrlSave(opt.url);
+                  if (active) {
+                    onAutoCrawlUrlRemove(
+                      autoCrawlUrls.find((u) => u.toLowerCase().startsWith(opt.url.toLowerCase())) || opt.url
+                    );
+                  } else {
+                    onAutoCrawlUrlSave(opt.url);
+                  }
                 }}
               >
-                {opt.name}
+                {active ? "✓ " : "+ "}{opt.name}
               </button>
             );
           })}
@@ -3881,24 +4226,61 @@ function Settings({
         <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
           <input
             className="box-input"
-            placeholder="https://classroom.google.com or custom web app URL"
+            placeholder="https://classroom.google.com/u/0/a/not-turned-in/all"
             value={crawlTargetInput}
             onChange={(e) => setCrawlTargetInput(e.target.value)}
-            onKeyDown={(e) => e.key === "Enter" && onAutoCrawlUrlSave(crawlTargetInput)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && crawlTargetInput.trim()) {
+                onAutoCrawlUrlSave(crawlTargetInput);
+                setCrawlTargetInput("");
+              }
+            }}
             style={{ flex: 1 }}
           />
-          <button className="btn tiny ghost" type="button" onClick={() => onAutoCrawlUrlSave(crawlTargetInput)}>
-            Save URL
+          <button
+            className="btn tiny ghost"
+            type="button"
+            onClick={() => {
+              if (!crawlTargetInput.trim()) return;
+              onAutoCrawlUrlSave(crawlTargetInput);
+              setCrawlTargetInput("");
+            }}
+          >
+            Add URL
           </button>
           <button
             className="btn tiny"
             type="button"
-            disabled={autoCrawling || !crawlTargetInput.trim()}
+            disabled={autoCrawling || (autoCrawlUrls.length === 0 && !crawlTargetInput.trim())}
             onClick={() => onRunAutoCrawlNow(crawlTargetInput)}
           >
-            <RotateCw size={13} /> {autoCrawling ? "Crawling..." : "Crawl Now"}
+            <RotateCw size={13} /> {autoCrawling ? "Crawling..." : autoCrawlUrls.length > 1 ? `Crawl All (${autoCrawlUrls.length})` : "Crawl Now"}
           </button>
         </div>
+
+        {autoCrawlUrls.length > 0 && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 10 }}>
+            {autoCrawlUrls.map((u) => (
+              <span
+                key={u}
+                className="pill"
+                style={{ display: "inline-flex", alignItems: "center", gap: 6, maxWidth: "100%" }}
+              >
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 320 }}>
+                  {u}
+                </span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${u}`}
+                  onClick={() => onAutoCrawlUrlRemove(u)}
+                  style={{ border: 0, background: "transparent", color: "inherit", cursor: "pointer", padding: 0, lineHeight: 1 }}
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
 
         <div className="muted" style={{ fontSize: 12, display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
           <span>{autoCrawlStatus || "Not run yet. Sign in to your LMS inside Study Browser first."}</span>

@@ -42,6 +42,11 @@
       "electron/**/*",
       "package.json"
     ],
+    "asarUnpack": [
+      "electron/icon.ico",
+      "electron/icon.png",
+      "electron/tray.png"
+    ],
     "win": {
       "target": [
         {

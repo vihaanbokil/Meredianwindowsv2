@@ -16,7 +16,11 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { exec, spawn } from "node:child_process";
 import { decryptJson, encryptJson, hashPassword, verifyPassword } from "./crypto.mjs";
-import { UNIVERSAL_CRAWLER_SCRIPT } from "./crawlerScript.mjs";
+import {
+  UNIVERSAL_CRAWLER_SCRIPT,
+  PREPARE_PAGE_FOR_CRAWL_SCRIPT,
+  extractTasksFromJson
+} from "./crawlerScript.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const isDev = !app.isPackaged;
@@ -222,60 +226,92 @@ function registerHelmHotkey() {
   if (!okAltShift) logEvent("WARN", "Could not register Alt+Shift+M");
 }
 
+const activeToasts = new Set();
+
+function resolveExternalIconPath(fileName = "icon.png") {
+  const candidates = [
+    path.join(process.resourcesPath || "", "app.asar.unpacked", "electron", fileName),
+    path.join(process.resourcesPath || "", fileName),
+    path.join(__dirname, fileName)
+  ];
+  // Windows native Toast & Shortcut APIs cannot read files inside app.asar
+  for (const p of candidates) {
+    if (p && !p.includes("app.asar" + path.sep) && fs.existsSync(p)) {
+      return p;
+    }
+  }
+  return null;
+}
+
 function ensureWindowsLaunchHotkey() {
   if (process.platform !== "win32") return;
   try {
-    const startMenuLink = path.join(
+    const startMenuDir = path.join(
       app.getPath("appData"),
       "Microsoft",
       "Windows",
       "Start Menu",
-      "Programs",
-      "Meredian.lnk"
+      "Programs"
     );
+    const startMenuLink = path.join(startMenuDir, "Meredian.lnk");
     const desktopLink = path.join(app.getPath("desktop"), "Meredian.lnk");
-    const targetPath = process.execPath;
+    const portableExe = process.env.PORTABLE_EXECUTABLE_FILE;
+    const targetPath = app.isPackaged && portableExe ? portableExe : process.execPath;
     const args = app.isPackaged ? "" : `"${path.join(__dirname, "..")}"`;
-    const workDir = app.isPackaged ? path.dirname(process.execPath) : path.join(__dirname, "..");
-    const iconPath = path.join(__dirname, "icon.ico");
-    const esc = (v) => String(v).replace(/'/g, "''");
+    const workDir = app.isPackaged ? path.dirname(targetPath) : path.join(__dirname, "..");
+    const iconPath = resolveExternalIconPath("icon.ico");
 
+    fs.mkdirSync(startMenuDir, { recursive: true });
+
+    // Stamp System.AppUserModel.ID onto Start Menu (and Desktop if present) shortcuts
+    // so Windows 10/11 Action Center accepts native toast notifications.
+    const shortcutOpts = {
+      target: targetPath,
+      args,
+      cwd: workDir,
+      description: "Meredian",
+      appUserModelId: "com.meredian.desktop",
+      ...(iconPath ? { icon: iconPath, iconIndex: 0 } : {})
+    };
+
+    const okStart = shell.writeShortcutLink(startMenuLink, "replace", shortcutOpts);
+    if (!okStart) {
+      logEvent("WARN", "Failed to write Start Menu shortcut with AppUserModelId", startMenuLink);
+    }
+    if (fs.existsSync(desktopLink)) {
+      shell.writeShortcutLink(desktopLink, "replace", shortcutOpts);
+    }
+
+    const esc = (v) => String(v).replace(/'/g, "''");
     const psLines = [
       "New-Item -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Force | Out-Null;",
       "Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Name 'DisplayName' -Value 'Meredian';",
-      `if (Test-Path '${esc(iconPath)}') { Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Name 'IconUri' -Value '${esc(iconPath)}' };`,
-      "$ws = New-Object -ComObject WScript.Shell;",
-      `$targets = @('${esc(startMenuLink)}');`,
-      `if (Test-Path '${esc(desktopLink)}') { $targets += '${esc(desktopLink)}' };`,
-      "foreach ($lnk in $targets) {",
-      "  $dir = Split-Path -Parent $lnk;",
-      "  if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null };",
-      "  $s = $ws.CreateShortcut($lnk);",
-      `  $s.TargetPath = '${esc(targetPath)}';`,
-      `  $s.Arguments = '${esc(args)}';`,
-      `  $s.WorkingDirectory = '${esc(workDir)}';`,
-      `  if (Test-Path '${esc(iconPath)}') { $s.IconLocation = '${esc(iconPath)}' };`,
-      "  $s.Hotkey = 'Alt+Shift+M';",
-      "  $s.Save();",
-      "}"
-    ];
+      iconPath
+        ? `Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Name 'IconUri' -Value '${esc(iconPath)}';`
+        : ""
+    ].filter(Boolean);
 
     spawn("powershell.exe", ["-NoProfile", "-Command", psLines.join(" ")], {
       windowsHide: true,
       stdio: "ignore"
     });
   } catch (err) {
-    logEvent("WARN", "Failed to register Windows launch shortcut hotkey", err?.message || err);
+    logEvent("WARN", "Failed to register Windows launch shortcut / AppUserModelId", err?.message || err);
   }
 }
 
 function applyAutoLaunch(enabled) {
   const isEnabled = Boolean(enabled);
+  const portableExe = process.env.PORTABLE_EXECUTABLE_FILE;
+  const targetPath = app.isPackaged && portableExe ? portableExe : process.execPath;
+  const launchArgs = app.isPackaged ? "" : `"${path.join(__dirname, "..")}"`;
+  const workDir = app.isPackaged ? path.dirname(targetPath) : path.join(__dirname, "..");
+
   if (process.platform !== "win32") {
     app.setLoginItemSettings({
       openAtLogin: isEnabled,
       openAsHidden: false,
-      path: process.execPath,
+      path: targetPath,
       args: app.isPackaged ? [] : [path.join(__dirname, "..")]
     });
     return;
@@ -289,45 +325,47 @@ function applyAutoLaunch(enabled) {
   }
 
   try {
-    const startupLink = path.join(
+    const startupDir = path.join(
       app.getPath("appData"),
       "Microsoft",
       "Windows",
       "Start Menu",
       "Programs",
-      "Startup",
-      "Meredian.lnk"
+      "Startup"
     );
-    const esc = (v) => String(v).replace(/'/g, "''");
+    const startupLink = path.join(startupDir, "Meredian.lnk");
+
     if (!isEnabled) {
-      if (fs.existsSync(startupLink)) fs.unlinkSync(startupLink);
+      if (fs.existsSync(startupLink)) {
+        fs.unlinkSync(startupLink);
+        logEvent("INFO", "Removed Windows Startup shortcut", startupLink);
+      }
       return;
     }
 
-    const targetPath = process.execPath;
-    const args = app.isPackaged ? "" : `"${path.join(__dirname, "..")}"`;
-    const workDir = app.isPackaged ? path.dirname(process.execPath) : path.join(__dirname, "..");
-    const iconPath = path.join(__dirname, "icon.ico");
+    fs.mkdirSync(startupDir, { recursive: true });
 
-    const psLines = [
-      "New-Item -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Force | Out-Null;",
-      "Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Name 'DisplayName' -Value 'Meredian';",
-      `if (Test-Path '${esc(iconPath)}') { Set-ItemProperty -Path 'HKCU:\\Software\\Classes\\AppUserModelId\\com.meredian.desktop' -Name 'IconUri' -Value '${esc(iconPath)}' };`,
-      "$ws = New-Object -ComObject WScript.Shell;",
-      `$dir = Split-Path -Parent '${esc(startupLink)}';`,
-      "if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null };",
-      `$s = $ws.CreateShortcut('${esc(startupLink)}');`,
-      `  $s.TargetPath = '${esc(targetPath)}';`,
-      `  $s.Arguments = '${esc(args)}';`,
-      `  $s.WorkingDirectory = '${esc(workDir)}';`,
-      `  if (Test-Path '${esc(iconPath)}') { $s.IconLocation = '${esc(iconPath)}' };`,
-      "  $s.Save();"
+    const iconCandidates = [
+      path.join(process.resourcesPath || "", "icon.ico"),
+      path.join(path.dirname(targetPath), "icon.ico"),
+      path.join(__dirname, "icon.ico")
     ];
+    const resolvedIcon = iconCandidates.find((p) => p && fs.existsSync(p));
 
-    spawn("powershell.exe", ["-NoProfile", "-Command", psLines.join(" ")], {
-      windowsHide: true,
-      stdio: "ignore"
+    const ok = shell.writeShortcutLink(startupLink, "replace", {
+      target: targetPath,
+      args: launchArgs,
+      cwd: workDir,
+      description: "Launch Meredian at Windows sign-in",
+      appUserModelId: "com.meredian.desktop",
+      ...(resolvedIcon ? { icon: resolvedIcon, iconIndex: 0 } : {})
     });
+
+    if (ok) {
+      logEvent("INFO", "Windows Startup shortcut updated", `${startupLink} -> ${targetPath}`);
+    } else {
+      logEvent("WARN", "shell.writeShortcutLink returned false for Windows Startup shortcut", startupLink);
+    }
   } catch (err) {
     logEvent("WARN", "Failed to configure Windows Startup shortcut", err?.message || err);
   }
@@ -389,24 +427,48 @@ function createFocusWidgetWindow() {
 function notify(title, body) {
   const settings = readJson("settings.json", { reminderSound: true });
   const silent = settings.reminderSound === false;
-  if (Notification.isSupported()) {
-    const iconPath = path.join(__dirname, "icon.png");
-    const toast = new Notification({
-      title,
-      body,
-      silent,
-      ...(fs.existsSync(iconPath) ? { icon: iconPath } : {})
-    });
-    toast.on("click", showHelm);
-    toast.on("failed", (_ev, err) => {
-      logEvent("WARN", "Native Windows toast failed, falling back to tray balloon", err);
-      if (process.platform === "win32" && tray) {
+  const fallbackBalloon = () => {
+    if (process.platform === "win32" && tray) {
+      try {
         tray.displayBalloon({ iconType: "info", title, content: body });
+      } catch (err) {
+        logEvent("WARN", "Tray balloon fallback failed", err?.message || err);
       }
-    });
-    toast.show();
-  } else if (process.platform === "win32" && tray) {
-    tray.displayBalloon({ iconType: "info", title, content: body });
+    }
+  };
+
+  if (Notification.isSupported()) {
+    try {
+      const iconPath = resolveExternalIconPath("icon.png");
+      const toast = new Notification({
+        title: String(title || "Meredian"),
+        body: String(body || ""),
+        silent,
+        ...(iconPath ? { icon: iconPath } : {})
+      });
+      // Keep reference alive so Windows does not drop the toast due to GC
+      activeToasts.add(toast);
+      const cleanup = () => activeToasts.delete(toast);
+      toast.on("click", () => {
+        cleanup();
+        showHelm();
+      });
+      toast.on("close", cleanup);
+      toast.on("show", () => {
+        logEvent("INFO", "Windows toast displayed", title);
+      });
+      toast.on("failed", (_ev, err) => {
+        cleanup();
+        logEvent("WARN", "Native Windows toast failed, falling back to tray balloon", err);
+        fallbackBalloon();
+      });
+      toast.show();
+    } catch (err) {
+      logEvent("WARN", "Failed to create native Windows toast", err?.message || err);
+      fallbackBalloon();
+    }
+  } else {
+    fallbackBalloon();
   }
   sendToWindow("notice", { title, body, at: Date.now() });
 }
@@ -880,14 +942,35 @@ function isDomainPermitted(targetUrl) {
   });
 }
 
+function getConfiguredCrawlUrls(settings) {
+  const list = Array.isArray(settings?.autoCrawlUrls)
+    ? settings.autoCrawlUrls
+    : settings?.autoCrawlUrl
+    ? [settings.autoCrawlUrl]
+    : [];
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    const clean = String(raw || "").trim();
+    if (!clean) continue;
+    const normalized = clean.startsWith("http") ? clean : `https://${clean}`;
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
 function tickAutoCrawl() {
   if (!session || autoCrawlInFlight) return;
   const settings = readJson("settings.json", {});
-  if (!settings.autoCrawlEnabled || !settings.autoCrawlUrl) return;
+  const urls = getConfiguredCrawlUrls(settings);
+  if (!settings.autoCrawlEnabled || urls.length === 0) return;
   const intervalMs = Math.max(5, Number(settings.autoCrawlIntervalMinutes || 30)) * 60 * 1000;
   const lastRun = Number(settings.autoCrawlLastRun || 0);
   if (Date.now() - lastRun < intervalMs) return;
-  sendToWindow("auto-crawl:trigger", { url: settings.autoCrawlUrl });
+  sendToWindow("auto-crawl:trigger", { url: urls[0], urls });
 }
 
 ipcMain.handle("crawl:background", async (_e, payload) => {
@@ -915,8 +998,12 @@ ipcMain.handle("crawl:background", async (_e, payload) => {
   autoCrawlInFlight = true;
   let crawlWin = null;
   let timeoutId = null;
+  let debuggerAttached = false;
+  const capturedRequests = [];
+  const API_URL_HINT_RE = /graphql|\/api\/|assignment|task|submission|coursework|assessment|planner|todo|deadline|homework/i;
 
   try {
+    logEvent("INFO", "Background crawl started", targetUrl);
     crawlWin = new BrowserWindow({
       show: false,
       width: 1280,
@@ -930,10 +1017,36 @@ ipcMain.handle("crawl:background", async (_e, payload) => {
       }
     });
 
+    // Attach CDP Network listener to capture structured JSON/GraphQL API payloads
+    try {
+      crawlWin.webContents.debugger.attach("1.3");
+      debuggerAttached = true;
+      await crawlWin.webContents.debugger.sendCommand("Network.enable");
+      crawlWin.webContents.debugger.on("message", (_ev, method, params) => {
+        if (method !== "Network.responseReceived") return;
+        const mime = String(params?.response?.mimeType || "").toLowerCase();
+        const reqUrl = String(params?.response?.url || "");
+        const status = Number(params?.response?.status || 0);
+        if (
+          status >= 200 &&
+          status < 300 &&
+          mime.includes("json") &&
+          API_URL_HINT_RE.test(reqUrl) &&
+          capturedRequests.length < 25
+        ) {
+          capturedRequests.push({ requestId: params.requestId, url: reqUrl });
+        }
+      });
+    } catch (dbgErr) {
+      logEvent("WARN", "CDP Network listener unavailable; using DOM crawl only", dbgErr?.message || dbgErr);
+    }
+
+    let timedOut = false;
     await new Promise((resolve, reject) => {
       timeoutId = setTimeout(() => {
-        reject(new Error("Background crawl timed out after 25 seconds."));
-      }, 25_000);
+        timedOut = true;
+        reject(new Error("Background crawl timed out after 30 seconds."));
+      }, 30_000);
 
       crawlWin.webContents.once("did-finish-load", () => {
         setTimeout(resolve, 2500);
@@ -946,17 +1059,126 @@ ipcMain.handle("crawl:background", async (_e, payload) => {
       crawlWin.loadURL(targetUrl).catch(reject);
     });
 
-    const finalUrl = crawlWin.webContents.getURL();
-    const pageTitle = crawlWin.webContents.getTitle();
-    const result = await crawlWin.webContents.executeJavaScript(UNIVERSAL_CRAWLER_SCRIPT, true);
+    const isAuthRedirect = (u, t) => {
+      const lu = String(u || "").toLowerCase();
+      return (
+        lu.includes("accounts.google") ||
+        lu.includes("/login") ||
+        lu.includes("/signin") ||
+        /sign in|log in/i.test(String(t || ""))
+      );
+    };
+
+    const mergeTaskLists = (apiTasks, domTasks) => {
+      const merged = [];
+      const seen = new Set();
+      for (const t of [...apiTasks, ...domTasks]) {
+        if (!t || !t.title) continue;
+        const dayKey = t.due ? String(t.due).slice(0, 10) : "nodue";
+        const key = t.id
+          ? `id:${String(t.id)}`
+          : `${String(t.title).toLowerCase().trim()}|${String(t.subject || "").toLowerCase().trim()}|${dayKey}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        merged.push(t);
+      }
+      return merged;
+    };
+
+    let finalUrl = crawlWin.webContents.getURL();
+    let pageTitle = crawlWin.webContents.getTitle();
+    let domResult = null;
+    let apiTasks = [];
+
+    // Retry briefly for slow-hydrating SPAs (Toddle, Google Classroom, Canvas, ManageBac)
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts && !timedOut; attempt++) {
+      if (crawlWin.isDestroyed()) break;
+      if (crawlWin.webContents.isLoading()) {
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      finalUrl = crawlWin.webContents.getURL();
+      pageTitle = crawlWin.webContents.getTitle();
+      if (isAuthRedirect(finalUrl, pageTitle)) {
+        break;
+      }
+
+      // Expand collapsed sections & scroll lazy-loaded lists before extracting DOM
+      try {
+        await crawlWin.webContents.executeJavaScript(PREPARE_PAGE_FOR_CRAWL_SCRIPT, true);
+      } catch {
+        /* ignore prep errors */
+      }
+
+      domResult = await crawlWin.webContents.executeJavaScript(UNIVERSAL_CRAWLER_SCRIPT, true);
+      const domCount = Array.isArray(domResult?.tasks) ? domResult.tasks.length : 0;
+      if (domCount > 0 || capturedRequests.length > 0) {
+        break;
+      }
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+
+    // Parse captured JSON API payloads (structured data immune to obfuscated DOM)
+    if (debuggerAttached && capturedRequests.length > 0 && !crawlWin.isDestroyed()) {
+      const hostLabel = (() => {
+        try {
+          const h = new URL(finalUrl).hostname.toLowerCase();
+          if (h.includes("classroom")) return "Google Classroom";
+          if (h.includes("toddle")) return "Toddle LMS";
+          if (h.includes("canvas")) return "Canvas LMS";
+          if (h.includes("managebac")) return "ManageBac";
+          return h;
+        } catch {
+          return "Academic API";
+        }
+      })();
+      for (const req of capturedRequests) {
+        try {
+          const bodyRes = await crawlWin.webContents.debugger.sendCommand("Network.getResponseBody", {
+            requestId: req.requestId
+          });
+          const rawBody = bodyRes?.base64Encoded
+            ? Buffer.from(bodyRes.body, "base64").toString("utf8")
+            : bodyRes?.body;
+          if (!rawBody || rawBody.length > 2 * 1024 * 1024) continue;
+          const json = JSON.parse(rawBody);
+          const extracted = extractTasksFromJson(json, hostLabel);
+          if (extracted.length > 0) {
+            apiTasks.push(...extracted);
+          }
+        } catch {
+          /* ignore evicted or non-JSON response bodies */
+        }
+      }
+    }
+
+    const domTasks = Array.isArray(domResult?.tasks) ? domResult.tasks : [];
+    const tasks = mergeTaskLists(apiTasks, domTasks);
+    logEvent(
+      "INFO",
+      "Background crawl finished",
+      `${finalUrl} -> ${tasks.length} tasks (api=${apiTasks.length}, dom=${domTasks.length}, payloads=${capturedRequests.length})`
+    );
     return {
       skipped: false,
-      tasks: Array.isArray(result?.tasks) ? result.tasks : [],
-      title: result?.title || pageTitle || "",
+      tasks,
+      title: domResult?.title || pageTitle || "",
       finalUrl
     };
+  } catch (err) {
+    logEvent("WARN", "Background crawl failed", `${targetUrl}: ${err?.message || err}`);
+    throw err;
   } finally {
     if (timeoutId) clearTimeout(timeoutId);
+    if (debuggerAttached && crawlWin && !crawlWin.isDestroyed()) {
+      try {
+        crawlWin.webContents.debugger.detach();
+      } catch {
+        /* already detached */
+      }
+    }
     if (crawlWin && !crawlWin.isDestroyed()) {
       crawlWin.destroy();
     }
